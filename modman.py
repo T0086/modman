@@ -612,6 +612,22 @@ def nexus_validate(key=None, timeout=15):
         return False, f'{type(e).__name__}: {e}'
 
 
+def _build_no(text):
+    """从 'Nightly01240' 这种里抠出构建号 1240；抠不出返回 None。"""
+    m = re.search(r'[Nn]ightly[\s._-]*0*(\d+)', str(text or ''))
+    if m:
+        return int(m.group(1))
+    m = re.search(r'\b0*(\d{3,})\b', str(text or ''))
+    return int(m.group(1)) if m else None
+
+
+def _name_epoch(name):
+    """从文件名里的 10 位 Unix 时间戳取日期（Nexus 的 <名字>-<id>-<版本>-<时间戳> 格式）。"""
+    for m in re.finditer(r'\b(1[5-9]\d{8})\b', str(name or '')):
+        return int(m.group(1))
+    return None
+
+
 def nexus_latest(archive, timeout=20):
     """问 Nexus 这个包的最新版本。返回 dict(status, local, remote, url, error)。
 
@@ -646,17 +662,26 @@ def nexus_latest(archive, timeout=20):
         return {'status': 'error', 'local': local, 'remote': '', 'url': page,
                 'error': 'Nexus 没返回版本号'}
     lt, rt = _ver_tuple(local), _ver_tuple(remote)
-    if not lt or not rt:
-        # 比如 REFramework 的 "Nightly01240"：不是版本号，不能拿来比，别瞎报有新版
-        status = 'unknown'
-    elif rt > lt:
-        status = 'newer'
-    elif rt == lt:
-        status = 'same'
+    basis = ''
+    if lt and rt:
+        basis = '版本号'
+        status = 'newer' if rt > lt else ('same' if rt == lt else 'older')
     else:
-        status = 'older'
+        # 版本号不是数字（REFramework 的 "Nightly01240"）：先比构建号，再比日期
+        lb, rb = _build_no(local or name), _build_no(remote)
+        if lb is not None and rb is not None:
+            basis = '构建号'
+            status = 'newer' if rb > lb else ('same' if rb == lb else 'older')
+        else:
+            le, re_ = _name_epoch(name), int(data.get('updated_timestamp') or 0) or None
+            if le and re_:
+                basis = '日期'
+                status = 'newer' if re_ > le else ('same' if re_ == le else 'older')
+            else:
+                basis = ''
+                status = 'unknown'
     return {'status': status, 'local': local, 'remote': remote, 'url': page,
-            'error': '', 'mod_id': mid}
+            'error': '', 'mod_id': mid, 'basis': basis}
 
 
 def scan_game(game_dir):
@@ -891,6 +916,8 @@ if __name__ == '__main__':
                     'unknown': '无法比版本', 'noid': '认不出 id', 'nokey': '没 key',
                     'error': '出错'}.get(st, st)
             extra = f"  Nexus {r['remote']}" if r.get('remote') else ''
+            if r.get('basis'):
+                extra += f"（按{r['basis']}比）"
             err = f"  （{r['error']}）" if r.get('error') else ''
             print(f'{line}  本地 {r["local"] or "?"}{extra}  {name}{err}')
         sys.exit(0)

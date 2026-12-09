@@ -279,14 +279,14 @@ class App(tk.Tk):
         # 左栏
         self.lb_mods.delete(0, 'end')
         self.mods = core.list_mods(self.v_mods.get().strip())
-        for m in self.mods:
+        for i, m in enumerate(self.mods, 1):
             tag = {'same': '已最新', 'update': '可更新', 'new': '未装',
                    'unknown': '看不清', None: '—'}.get(self.status.get(m['name']), '—')
             v = m.get('version') or ''
             vtxt = f' v{v}' if v else ''
             nx = self.nexus.get(m['name'])
             nxtxt = ('　⇧ Nexus ' + nx['remote']) if nx and nx.get('status') == 'newer' else ''
-            self.lb_mods.insert('end', f'[{tag}] {m["name"]}{vtxt}{nxtxt}　·　{human(m["size"])}')
+            self.lb_mods.insert('end', f'{i:>2d}. [{tag}] {m["name"]}{vtxt}{nxtxt}　·　{human(m["size"])}')
         # 右栏
         self.lb_done.delete(0, 'end')
         self.inst = core.load_installed()
@@ -313,7 +313,8 @@ class App(tk.Tk):
                                   for it in (scanned[i] for i in hit))
                     base = os.path.splitext(m['name'])[0]
                     self.right_items.append({'name': base, 'tracked': tracked, 'kind': 'archive'})
-                    self.lb_done.insert('end', f'[{"可撤" if tracked else "手动"}] {base}')
+                    no = self.mods.index(m) + 1
+                    self.lb_done.insert('end', f'{no:>2d}. [{"可撤" if tracked else "手动"}] {base}')
             for i, it in enumerate(scanned):
                 if i in used:
                     continue
@@ -321,7 +322,7 @@ class App(tk.Tk):
                               for t in taken)
                 self.right_items.append({'name': it['name'], 'tracked': tracked,
                                          'kind': it['kind'], 'path': it['path']})
-                self.lb_done.insert('end', f'[{"可撤" if tracked else "手动"}] {it["name"]}')
+                self.lb_done.insert('end', f'  · [{"可撤" if tracked else "手动"}] {it["name"]}')
             n_tracked = sum(1 for it in self.right_items if it['tracked'])
             self.set_status(f'{len(self.mods)} 个包 / 游戏里 {len(self.right_items)} 项'
                             f'（可撤 {n_tracked}、手动 {len(self.right_items) - n_tracked}）')
@@ -522,7 +523,9 @@ class App(tk.Tk):
                 self.nexus[m['name']] = r
                 if r['status'] == 'newer':
                     newer += 1
-                    self.log(f'  有新版：{m["name"]}　本地 {r["local"]} → Nexus {r["remote"]}　{r["url"]}')
+                    why = f'（按{r["basis"]}比）' if r.get('basis') else ''
+                    self.log(f'  有新版：{m["name"]}　本地 {r["local"] or "?"} → '
+                             f'Nexus {r["remote"]}{why}　{r["url"]}')
                 elif r['status'] == 'same':
                     same += 1
                 else:
