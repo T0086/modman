@@ -31,6 +31,87 @@ def human(n):
         n /= 1024
 
 
+class ThinScrollbar(tk.Canvas):
+    """10px 宽的自绘滚动条：只有一条圆角滑块，没有箭头和凹槽按钮。"""
+
+    WIDTH = 10
+
+    def __init__(self, master, palette, command=None, **kw):
+        kw.setdefault('width', self.WIDTH)
+        kw.setdefault('highlightthickness', 0)
+        kw.setdefault('borderwidth', 0)
+        kw.setdefault('bg', palette['listbg'])
+        super().__init__(master, **kw)
+        self.p = palette
+        self.command = command
+        self.first, self.last = 0.0, 1.0
+        self._drag = None
+        self._hover = False
+        self.bind('<Configure>', lambda e: self.redraw())
+        self.bind('<Button-1>', self._press)
+        self.bind('<B1-Motion>', self._motion)
+        self.bind('<ButtonRelease-1>', lambda e: setattr(self, '_drag', None))
+        self.bind('<Enter>', lambda e: self._set_hover(True))
+        self.bind('<Leave>', lambda e: self._set_hover(False))
+
+    def _set_hover(self, v):
+        self._hover = v
+        self.redraw()
+
+    def set(self, first, last):
+        self.first, self.last = float(first), float(last)
+        self.redraw()
+
+    def _geom(self):
+        h = max(self.winfo_height(), 1)
+        span = max(self.last - self.first, 0.02)
+        top = int(self.first * h)
+        bot = max(top + 18, int((self.first + span) * h))
+        return h, top, min(bot, h)
+
+    def redraw(self):
+        self.delete('all')
+        h, top, bot = self._geom()
+        if self.last - self.first >= 0.999:
+            return                              # 全显示得下就不画滑块
+        col = self.p['sel'] if self._hover else self.p['border']
+        x0, x1 = 3, self.WIDTH - 3
+        r = (x1 - x0) // 2
+        self.create_rectangle(x0, top + r, x1, bot - r, fill=col, outline='')
+        self.create_oval(x0, top, x1, top + 2 * r, fill=col, outline='')
+        self.create_oval(x0, bot - 2 * r, x1, bot, fill=col, outline='')
+
+    # 拖动：按下去先跳过去，再跟着走
+    def _press(self, e):
+        h, top, bot = self._geom()
+        if top <= e.y <= bot:
+            self._drag = ('grab', e.y - top)
+        else:
+            self._drag = ('jump', 0)
+            self._jump(e.y)
+
+    def _jump(self, y):
+        if not self.command:
+            return
+        h = max(self.winfo_height(), 1)
+        frac = min(max(y / h - (self.last - self.first) / 2, 0.0), 1.0)
+        self.command('moveto', frac)
+
+    def _motion(self, e):
+        if not self._drag:
+            return
+        kind, off = self._drag
+        if kind == 'jump':
+            self._jump(e.y)
+            return
+        h = max(self.winfo_height(), 1)
+        span = self.last - self.first
+        frac = (e.y - off) / h
+        frac = min(max(frac, 0.0), max(1.0 - span, 0.0))
+        if self.command:
+            self.command('moveto', frac)
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -44,6 +125,7 @@ class App(tk.Tk):
         self.index = {}           # 文件名 → 它会写的目标路径集合（右栏对应关系用）
         self.nexus = {}           # 文件名 → 查过的 Nexus 结果
         self.right_items = []
+        self._scrollbars = []
         self.c = DARK if (self.cfg.get('theme') or 'dark') == 'dark' else LIGHT
         self._theme()
         self._build()
@@ -90,6 +172,11 @@ class App(tk.Tk):
         st.configure('TLabelframe', background=c['bg'], foreground=c['fg'],
                      bordercolor=c['border'])
         st.configure('TLabelframe.Label', background=c['bg'], foreground=c['sub'])
+        # 列表/文本框自己的滚动条用同一套色（tk 控件不吃 ttk 主题）
+        for _sb in getattr(self, '_scrollbars', []):
+            _sb.p = c
+            _sb.configure(bg=c['listbg'])
+            _sb.redraw()
         st.map('TCombobox',
                foreground=[('readonly', c['fg'])],
                fieldbackground=[('readonly', c['field'])],
@@ -205,7 +292,8 @@ class App(tk.Tk):
         left.columnconfigure(0, weight=1)
         self.lb_mods = self._listbox(left)
         self.lb_mods.grid(row=0, column=0, sticky='nsew')
-        sb = ttk.Scrollbar(left, command=self.lb_mods.yview)
+        sb = ThinScrollbar(left, self.c, command=self.lb_mods.yview)
+        self._scrollbars.append(sb)
         sb.grid(row=0, column=1, sticky='ns')
         self.lb_mods.configure(yscrollcommand=sb.set)
         self.lb_mods.bind('<Double-1>', lambda e: self.preview())
@@ -224,7 +312,8 @@ class App(tk.Tk):
         right.columnconfigure(0, weight=1)
         self.lb_done = self._listbox(right)
         self.lb_done.grid(row=0, column=0, sticky='nsew')
-        sb2 = ttk.Scrollbar(right, command=self.lb_done.yview)
+        sb2 = ThinScrollbar(right, self.c, command=self.lb_done.yview)
+        self._scrollbars.append(sb2)
         sb2.grid(row=0, column=1, sticky='ns')
         self.lb_done.configure(yscrollcommand=sb2.set)
         btn2 = ttk.Frame(right)
@@ -235,10 +324,16 @@ class App(tk.Tk):
 
         low = ttk.LabelFrame(self, text='日志', padding=6)
         low.pack(fill='both', expand=False, padx=14, pady=(0, 8))
-        self.logbox = tk.Text(low, height=8, wrap='word', state='disabled',
+        lrow = tk.Frame(low, bg=c['listbg'])
+        lrow.pack(fill='both', expand=True)
+        self.logbox = tk.Text(lrow, height=8, wrap='word', state='disabled',
                               bg=c['listbg'], fg=c['fg'], insertbackground=c['fg'],
                               borderwidth=0, highlightthickness=0)
-        self.logbox.pack(fill='both', expand=True)
+        self.logbox.pack(side='left', fill='both', expand=True)
+        logsb = ThinScrollbar(lrow, c, command=self.logbox.yview)
+        self._scrollbars.append(logsb)
+        logsb.pack(side='right', fill='y')
+        self.logbox.configure(yscrollcommand=logsb.set)
         self.v_status = tk.StringVar(value='先把两个目录填上')
         ttk.Label(self, textvariable=self.v_status, style='Sub.TLabel',
                   padding=(14, 0, 14, 8)).pack(fill='x')
