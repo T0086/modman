@@ -30,6 +30,7 @@ class App(tk.Tk):
         self.minsize(880, 560)
         self.cfg = core.load_cfg()
         self.mods = []
+        self.status = {}          # 文件名 → same/update/new/unknown
         self._build()
 
     # ---------- 布局 ----------
@@ -67,6 +68,8 @@ class App(tk.Tk):
         btn.grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
         ttk.Button(btn, text='干跑（看会写什么）', command=self.preview).pack(side='left')
         ttk.Button(btn, text='安装', command=self.install).pack(side='left', padx=8)
+        ttk.Button(btn, text='更新', command=self.update_selected).pack(side='left')
+        ttk.Button(btn, text='检查更新', command=self.check_updates).pack(side='left', padx=8)
 
         right = ttk.LabelFrame(mid, text='已装（卸载 = 删我加的、还原我覆盖的）', padding=8)
         right.grid(row=0, column=1, sticky='nsew')
@@ -113,11 +116,17 @@ class App(tk.Tk):
         self.set_status('目录已保存')
 
     def refresh_all(self):
-        # 左栏：下载目录里的压缩包
+        # 左栏：下载目录里的压缩包（带状态前缀，状态靠 diff_archive 现算）
         self.lb_mods.delete(0, 'end')
         self.mods = core.list_mods(self.v_mods.get().strip())
+        game_now = self.v_game.get().strip()
         for m in self.mods:
-            self.lb_mods.insert('end', f'{m["name"]}   ·  {human(m["size"])}')
+            st = self.status.get(m['name'])
+            tag = {'same': '已最新', 'update': '可更新', 'new': '未装',
+                   'unknown': '看不清', None: '—'}.get(st, '—')
+            v = m.get('version') or ''
+            vtxt = f' v{v}' if v else ''
+            self.lb_mods.insert('end', f'[{tag}] {m["name"]}{vtxt}   ·  {human(m["size"])}')
         # 右栏：扫游戏目录看到的实际已装（不只看本程序的记录）
         self.lb_done.delete(0, 'end')
         self.inst = core.load_installed()
@@ -176,6 +185,55 @@ class App(tk.Tk):
             for s in skipped:
                 txt.insert('end', f'  {s}\n')
         txt.configure(state='disabled')
+
+    def check_updates(self):
+        """把所有包和游戏目录比一遍：全一致=已最新，有差异=可更新，全缺=未装。"""
+        game = self.v_game.get().strip()
+        if not os.path.isdir(game):
+            messagebox.showerror('游戏目录不对', f'这个目录不存在：{game}')
+            return
+        mods = list(self.mods)
+
+        def job():
+            self.log('开始检查更新…')
+            for m in mods:
+                try:
+                    d = core.diff_archive(m['path'], game)
+                    self.status[m['name']] = d['status']
+                    if d['status'] == 'update':
+                        self.log(f'  可更新：{m["name"]}（差异 {len(d["changed"])} 个、缺 {len(d["missing"])} 个）')
+                    elif d['status'] == 'new':
+                        self.log(f'  未装：{m["name"]}')
+                except Exception as e:
+                    self.status[m['name']] = 'unknown'
+                    self.log(f'  看不清：{m["name"]}（{type(e).__name__}: {e}）')
+            up = sum(1 for v in self.status.values() if v == 'update')
+            self.log(f'检查完：{up} 个可更新')
+            self.set_status(f'{len(mods)} 个包，{up} 个可更新')
+            self.after(0, self.refresh_all)
+
+        self.run_bg(job)
+
+    def update_selected(self):
+        m = self._sel_mod()
+        if not m:
+            return
+        game = self.v_game.get().strip()
+        if not os.path.isdir(game):
+            messagebox.showerror('游戏目录不对', f'这个目录不存在：{game}')
+            return
+        try:
+            d = core.diff_archive(m['path'], game)
+        except Exception as e:
+            messagebox.showerror('检查失败', f'{type(e).__name__}: {e}')
+            return
+        if d['status'] == 'same':
+            messagebox.showinfo('已经是最新', f'「{m["name"]}」里的文件和游戏里完全一致，不用更新。')
+            return
+        what = '没装过，要装吗' if d['status'] == 'new' else f'有 {len(d["changed"])} 个文件不一样，要更新吗'
+        if not messagebox.askyesno('确认更新', f'「{m["name"]}」{what}？\n\n覆盖前会备份，更新后能撤回。'):
+            return
+        self.run_bg(self._do_install, m, game, False)
 
     def install(self):
         m = self._sel_mod()
@@ -288,6 +346,8 @@ class App(tk.Tk):
 def main():
     app = App()
     app.refresh_all()
+    # 起来就自己查一遍状态（放后台线程，别卡住窗口）
+    app.after(800, app.check_updates)
     app.mainloop()
 
 

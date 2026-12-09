@@ -424,6 +424,66 @@ def scan_game(game_dir):
     return out
 
 
+def guess_version(name):
+    """从文件名里猜版本，只作提示，不参与「要不要更新」的判断。
+
+    先找带点的版本（2.4.7 / 1.14.0）；找不到再按 Nexus 的 <modid>-<主>-<次>-<时间戳> 拆。
+    文件名里常有日期（2026-09-13），一定要排除，不然会当成版本。
+    """
+    base = os.path.splitext(name)[0]
+    # 去掉日期/时间戳这类噪音
+    base = re.sub(r'\b20\d{2}[-_.]\d{1,2}[-_.]\d{1,2}[^\s]*', ' ', base)
+    base = re.sub(r'\b\d{10}\b', ' ', base)
+    m = re.search(r'(?<![\d.])(\d+\.\d+(?:\.\d+)*)(?![\d.])', base)
+    if m:
+        return m.group(1)
+    parts = [x for x in re.split(r'[\s_-]+', base) if x]
+    nums = [x for x in parts if re.fullmatch(r'\d{1,4}', x)]
+    if len(nums) >= 2:
+        # Nexus 文件名开头那个大数是 mod id（比如 349），不是版本；丢掉再取
+        if len(nums[0]) >= 3 and len(nums) >= 3:
+            nums = nums[1:]
+        return '.'.join(nums[-2:])
+    return nums[-1] if nums else ''
+
+
+def diff_archive(archive, game_dir):
+    """这个包相对游戏目录是什么状态。
+
+    返回 {'status': 'same'|'update'|'new'|'unknown', 'changed': [...], 'missing': [...],
+          'extra_new': int, 'version': str, 'note': str}
+      same    包里的文件都在、大小都对上
+      update  有同名文件但大小不同（就是有新版本）
+      new     目标文件都不在（没装过）
+    """
+    try:
+        writes, skipped, note = plan(archive, game_dir)
+    except Exception as e:
+        return {'status': 'unknown', 'changed': [], 'missing': [], 'extra_new': 0,
+                'version': guess_version(os.path.basename(archive)),
+                'note': f'{type(e).__name__}: {e}'}
+    changed, missing, same = [], [], 0
+    for w in writes:
+        dst = os.path.join(game_dir, w['rel'].replace('/', os.sep))
+        if not os.path.exists(dst):
+            missing.append(w['rel'])
+        elif w.get('size') is not None and os.path.getsize(dst) != w['size']:
+            changed.append(w['rel'])
+        else:
+            same += 1
+    if changed:
+        status = 'update'
+    elif missing and same == 0:
+        status = 'new'
+    elif missing:
+        status = 'update'          # 装过一部分，补齐也算更新
+    else:
+        status = 'same'
+    return {'status': status, 'changed': changed, 'missing': missing,
+            'extra_new': 0, 'version': guess_version(os.path.basename(archive)),
+            'note': note, 'total': len(writes), 'same': same}
+
+
 def list_mods(mods_dir):
     if not os.path.isdir(mods_dir):
         return []
