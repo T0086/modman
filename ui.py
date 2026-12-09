@@ -1,0 +1,259 @@
+# -*- coding: utf-8 -*-
+"""ui.py —— modman 的界面（tkinter，无第三方依赖）
+
+四块，各管一件事，不互相抢：
+  上面两条   —— 两个目录（mod 压缩包 / 游戏根）+ 保存
+  左列       —— 压缩包列表 + 干跑 / 安装（安装会先备份、能撤）
+  右列       —— 已装列表 + 卸载 / 全部撤回
+  底下       —— 日志：每一步干了什么、装到哪、有没有跳过
+"""
+import os
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+import modman as core
+
+
+def human(n):
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if n < 1024 or unit == 'GB':
+            return f'{n:.0f} {unit}' if unit == 'B' else f'{n:.1f} {unit}'
+        n /= 1024
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title('modman —— 装 mod、能撤回')
+        self.geometry('1020x680')
+        self.minsize(880, 560)
+        self.cfg = core.load_cfg()
+        self.mods = []
+        self._build()
+
+    # ---------- 布局 ----------
+    def _build(self):
+        top = ttk.Frame(self, padding=(12, 10, 12, 6))
+        top.pack(fill='x')
+        self.v_mods = tk.StringVar(value=self.cfg.get('mods', ''))
+        self.v_game = tk.StringVar(value=self.cfg.get('game', ''))
+        self._dir_row(top, 0, 'mod 压缩包目录', self.v_mods)
+        self._dir_row(top, 1, '游戏根目录', self.v_game)
+        bar = ttk.Frame(top)
+        bar.grid(row=2, column=0, columnspan=3, sticky='w', pady=(6, 0))
+        ttk.Button(bar, text='保存这两个目录', command=self.save_cfg).pack(side='left')
+        self.v_dry = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text='只干跑，不真写', variable=self.v_dry).pack(side='left', padx=12)
+        ttk.Button(bar, text='刷新列表', command=self.refresh_all).pack(side='left')
+
+        mid = ttk.Frame(self, padding=(12, 0, 12, 6))
+        mid.pack(fill='both', expand=True)
+        mid.columnconfigure(0, weight=3)
+        mid.columnconfigure(1, weight=2)
+        mid.rowconfigure(0, weight=1)
+
+        left = ttk.LabelFrame(mid, text='压缩包（.zip / .7z）', padding=8)
+        left.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
+        left.rowconfigure(0, weight=1)
+        left.columnconfigure(0, weight=1)
+        self.lb_mods = tk.Listbox(left, activestyle='none', exportselection=False)
+        self.lb_mods.grid(row=0, column=0, sticky='nsew')
+        sb = ttk.Scrollbar(left, command=self.lb_mods.yview)
+        sb.grid(row=0, column=1, sticky='ns')
+        self.lb_mods.configure(yscrollcommand=sb.set)
+        self.lb_mods.bind('<Double-1>', lambda e: self.preview())
+        btn = ttk.Frame(left)
+        btn.grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
+        ttk.Button(btn, text='干跑（看会写什么）', command=self.preview).pack(side='left')
+        ttk.Button(btn, text='安装', command=self.install).pack(side='left', padx=8)
+
+        right = ttk.LabelFrame(mid, text='已装（卸载 = 删我加的、还原我覆盖的）', padding=8)
+        right.grid(row=0, column=1, sticky='nsew')
+        right.rowconfigure(0, weight=1)
+        right.columnconfigure(0, weight=1)
+        self.lb_done = tk.Listbox(right, activestyle='none', exportselection=False)
+        self.lb_done.grid(row=0, column=0, sticky='nsew')
+        sb2 = ttk.Scrollbar(right, command=self.lb_done.yview)
+        sb2.grid(row=0, column=1, sticky='ns')
+        self.lb_done.configure(yscrollcommand=sb2.set)
+        btn2 = ttk.Frame(right)
+        btn2.grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
+        ttk.Button(btn2, text='卸载选中', command=self.uninstall).pack(side='left')
+        ttk.Button(btn2, text='全部撤回', command=self.uninstall_all).pack(side='left', padx=8)
+
+        low = ttk.LabelFrame(self, text='日志', padding=6)
+        low.pack(fill='both', expand=False, padx=12, pady=(0, 10))
+        self.logbox = tk.Text(low, height=9, wrap='word', state='disabled')
+        self.logbox.pack(fill='both', expand=True)
+        self.v_status = tk.StringVar(value='先把两个目录填上')
+        ttk.Label(self, textvariable=self.v_status, anchor='w', padding=(12, 0, 12, 8)).pack(fill='x')
+
+    def _dir_row(self, parent, row, label, var):
+        ttk.Label(parent, text=label, width=14).grid(row=row, column=0, sticky='w', pady=2)
+        e = ttk.Entry(parent, textvariable=var)
+        e.grid(row=row, column=1, sticky='ew', padx=8, pady=2)
+        parent.columnconfigure(1, weight=1)
+        ttk.Button(parent, text='选…', width=4,
+                   command=lambda: self.pick_dir(var)).grid(row=row, column=2, pady=2)
+
+    # ---------- 动作 ----------
+    def pick_dir(self, var):
+        d = filedialog.askdirectory(initialdir=var.get() or os.path.expanduser('~'))
+        if d:
+            var.set(os.path.normpath(d))
+            self.save_cfg()
+            self.refresh_all()
+
+    def save_cfg(self):
+        self.cfg['mods'] = self.v_mods.get().strip()
+        self.cfg['game'] = self.v_game.get().strip()
+        core.save_cfg(self.cfg)
+        self.log(f'记住了两个目录：\n  mods = {self.cfg["mods"]}\n  game = {self.cfg["game"]}')
+        self.set_status('目录已保存')
+
+    def refresh_all(self):
+        self.lb_mods.delete(0, 'end')
+        self.mods = core.list_mods(self.v_mods.get().strip())
+        for m in self.mods:
+            self.lb_mods.insert('end', f'{m["name"]}   ·  {human(m["size"])}')
+        self.lb_done.delete(0, 'end')
+        self.inst = core.load_installed()
+        for k, rec in self.inst.items():
+            self.lb_done.insert('end', f'{rec.get("label", k)}   ·  {len(rec.get("files", []))} 文件')
+        self.set_status(f'{len(self.mods)} 个包 / 已装 {len(self.inst)} 个')
+
+    def _sel_mod(self):
+        s = self.lb_mods.curselection()
+        if not s:
+            messagebox.showinfo('选一个', '先在左边选一个压缩包')
+            return None
+        return self.mods[s[0]]
+
+    def preview(self):
+        m = self._sel_mod()
+        if not m:
+            return
+        game = self.v_game.get().strip()
+        if not os.path.isdir(game):
+            messagebox.showerror('游戏目录不对', f'这个目录不存在：{game}')
+            return
+        try:
+            writes, skipped, note = core.plan(m['path'], game)
+        except Exception as e:
+            messagebox.showerror('读不了这个包', f'{type(e).__name__}: {e}')
+            return
+        win = tk.Toplevel(self)
+        win.title(f'干跑：{m["name"]}')
+        win.geometry('720x460')
+        txt = tk.Text(win, wrap='none')
+        txt.pack(fill='both', expand=True)
+        txt.insert('end', note + '\n\n')
+        for w in writes:
+            mark = '覆盖' if w['action'] == 'overwrite' else '新增'
+            txt.insert('end', f'[{mark}] {w["rel"]}\n')
+        if skipped:
+            txt.insert('end', '\n忽略（readme / 图片等）：\n')
+            for s in skipped:
+                txt.insert('end', f'  {s}\n')
+        txt.configure(state='disabled')
+
+    def install(self):
+        m = self._sel_mod()
+        if not m:
+            return
+        game = self.v_game.get().strip()
+        if not os.path.isdir(game):
+            messagebox.showerror('游戏目录不对', f'这个目录不存在：{game}')
+            return
+        dry = self.v_dry.get()
+        if not dry and not messagebox.askyesno(
+                '确认安装', f'把「{m["name"]}」装进：\n{game}\n\n覆盖前会自动备份，之后能撤回。继续？'):
+            return
+        self.run_bg(self._do_install, m, game, dry)
+
+    def _do_install(self, m, game, dry):
+        try:
+            if dry:
+                writes, skipped, note = core.plan(m['path'], game)
+                self.log(f'[干跑] {m["name"]}：{note}')
+                for w in writes:
+                    self.log(f'   {"覆盖" if w["action"] == "overwrite" else "新增"} {w["rel"]}')
+                self.set_status('干跑完成，没写任何文件')
+                return
+            ok, msg, rec = core.install(m['path'], game)
+            self.log(('[装好] ' if ok else '[失败] ') + msg)
+            for f in rec.get('files', [])[:60]:
+                self.log(f'   → {f}')
+            if len(rec.get('files', [])) > 60:
+                self.log(f'   …另有 {len(rec["files"]) - 60} 个')
+            self.set_status(msg)
+        except Exception as e:
+            self.log(f'[出错] {type(e).__name__}: {e}')
+            self.set_status('安装失败，看日志')
+        finally:
+            self.after(0, self.refresh_all)
+
+    def uninstall(self):
+        s = self.lb_done.curselection()
+        if not s:
+            messagebox.showinfo('选一个', '先在右边选一个已装的')
+            return
+        key = list(self.inst.keys())[s[0]]
+        rec = self.inst[key]
+        if not messagebox.askyesno('确认卸载', f'撤掉「{rec.get("label", key)}」？\n会删掉它加的文件，并把覆盖过的还原回去。'):
+            return
+        game = self.v_game.get().strip()
+        self.run_bg(self._do_uninstall, key, game)
+
+    def _do_uninstall(self, key, game):
+        try:
+            ok, msg = core.uninstall(key, game)
+            self.log(('[撤回] ' if ok else '[失败] ') + msg)
+            self.set_status(msg)
+        except Exception as e:
+            self.log(f'[出错] {type(e).__name__}: {e}')
+        finally:
+            self.after(0, self.refresh_all)
+
+    def uninstall_all(self):
+        if not self.inst:
+            return
+        if not messagebox.askyesno('全部撤回', f'把已装的 {len(self.inst)} 个全部撤掉？'):
+            return
+        game = self.v_game.get().strip()
+
+        def job():
+            for key in list(self.inst.keys()):
+                try:
+                    ok, msg = core.uninstall(key, game)
+                    self.log(('[撤回] ' if ok else '[失败] ') + msg)
+                except Exception as e:
+                    self.log(f'[出错] {key}: {e}')
+            self.after(0, self.refresh_all)
+
+        self.run_bg(job)
+
+    # ---------- 小工具 ----------
+    def run_bg(self, fn, *a):
+        self.set_status('干活中…')
+        threading.Thread(target=fn, args=a, daemon=True).start()
+
+    def log(self, s):
+        self.logbox.configure(state='normal')
+        self.logbox.insert('end', s + '\n')
+        self.logbox.see('end')
+        self.logbox.configure(state='disabled')
+
+    def set_status(self, s):
+        self.after(0, lambda: self.v_status.set(s))
+
+
+def main():
+    app = App()
+    app.refresh_all()
+    app.mainloop()
+
+
+if __name__ == '__main__':
+    main()
