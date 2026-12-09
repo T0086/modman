@@ -237,94 +237,136 @@ def _skip(name):
     return base in SKIP_BASE or name.lower().endswith(SKIP_EXT)
 
 
-def plan(archive, game_dir):
-    """算出这个包会写哪些文件、分别覆盖还是新增。不动磁盘上的游戏目录。
+def _expand_nested(root, depth=2):
+    """把压缩包里的压缩包也解开（大整合包常见：zip 套 zip）。
 
-    返回 (writes, skipped, note)；writes 每条带 rel / size / action。
+    内层解到「和自己同名的目录」里，这样每一份内层包天然成为一个独立分支，
+    后面选版本时能看清楚；解不开的留着不动，不硬来。
     """
+    if depth <= 0:
+        return
+    for full, rel in list(_walk_files(root)):
+        if not full.lower().endswith(('.zip', '.7z', '.rar')):
+            continue
+        sub = os.path.splitext(full)[0]
+        try:
+            os.makedirs(sub, exist_ok=True)
+            extract(full, sub)
+            os.remove(full)
+            _expand_nested(sub, depth - 1)
+        except Exception:
+            shutil.rmtree(sub, ignore_errors=True)
+
+
+def _prepare(archive):
+    """解压 + 展开内层包。返回 (临时目录, [(full, rel)], kind)。调用方负责删临时目录。"""
     tmp = tempfile.mkdtemp(prefix='modman-')
+    kind = extract(archive, tmp)
+    _expand_nested(tmp)
+    files = _walk_files(tmp)
+    return tmp, files, kind
+
+
+def variants(archive):
+    """这个包里有几套可选的东西（分支版本 / 整合包里的多个 mod）。
+
+    返回 [] 表示只有一套、不用选；否则每项 {'name': 顶层目录, 'count': 文件数}。
+    """
+    tmp, files, _kind = _prepare(archive)
     try:
-        kind = extract(archive, tmp)
-        files = _walk_files(tmp)
-        if not files:
-            return [], [], '压缩包是空的'
+        groups = {}
+        for full, rel in files:
+            r = rel.replace('\\', '/')
+            if route_rel(r) is None and not os.path.basename(r).lower().endswith(('.pak', '.dll')):
+                continue
+            top = r.split('/', 1)[0] if '/' in r else '（根目录）'
+            groups[top] = groups.get(top, 0) + 1
+        if len(groups) <= 1:
+            return []
+        return [{'name': k, 'count': v} for k, v in sorted(groups.items(), key=lambda x: -x[1])]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _targets_for(files, game_dir, variant=None):
+    """把 (full, rel) 列表算成目标清单。variant 给了就只取那个顶层目录下的。"""
+    max_pak = 0
+    for fn in os.listdir(game_dir):
+        m = PAK_RE.match(fn)
+        if m and m.group(3):
+            max_pak = max(max_pak, int(m.group(3)))
+    out, skipped = [], []
+    for full, rel in files:
+        r = rel.replace('\\', '/')
+        if variant and variant != '（根目录）' and not r.startswith(variant + '/'):
+            continue
+        name = os.path.basename(r)
+        if _skip(name):
+            skipped.append(r)
+            continue
+        target = route_rel(r)
+        if target is None:
+            if name.lower().endswith('.pak'):
+                max_pak += 1
+                target = f're_chunk_000.pak.patch_{max_pak:03d}.pak'
+            elif name.lower().endswith('.dll') and name.lower() in ROOT_DLL_OK:
+                target = name
+            else:
+                skipped.append(r)
+                continue
+        out.append({'src': full, 'rel': target, 'size': os.path.getsize(full)})
+    return out, skipped
+
+
+def plan(archive, game_dir, variant=None):
+    """算出这个包会写哪些文件、覆盖还是新增。不动游戏目录。"""
+    tmp, files, kind = _prepare(archive)
+    try:
         rels = [r for _f, r in files]
         if not looks_like_mod(rels):
             return [], [], ('这个包不像 mod：没看到 reframework/ natives/ _storage_/ 这类目录，'
                             '也没有 .pak / modinfo.ini / dinput8.dll。可能是别的软件的安装包，先别装。')
-        max_pak = 0
-        for fn in os.listdir(game_dir):
-            m = PAK_RE.match(fn)
-            if m and m.group(3):
-                max_pak = max(max_pak, int(m.group(3)))
-        writes, skipped = [], []
-        for full, rel in files:
-            name = os.path.basename(rel)
-            if _skip(name):
-                skipped.append(rel)
-                continue
-            target = route_rel(rel)
-            if target is None:
-                if name.lower().endswith('.pak'):
-                    max_pak += 1
-                    target = f're_chunk_000.pak.patch_{max_pak:03d}.pak'
-                elif name.lower().endswith('.dll') and name.lower() in ROOT_DLL_OK:
-                    target = name
-                else:
-                    skipped.append(rel)
-                    continue
-            dst = os.path.join(game_dir, target.replace('/', os.sep))
-            writes.append({'src': full, 'rel': target, 'size': os.path.getsize(full),
+        targets, skipped = _targets_for(files, game_dir, variant)
+        writes = []
+        for t in targets:
+            dst = os.path.join(game_dir, t['rel'].replace('/', os.sep))
+            writes.append({'src': t['src'], 'rel': t['rel'], 'size': t['size'],
                            'action': 'overwrite' if os.path.exists(dst) else 'new'})
         note = f'{kind}：{len(writes)} 个文件会写入，{len(skipped)} 个忽略'
+        if variant:
+            note += f'（只装分支「{variant}」）'
         return writes, skipped, note
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ---------------- 安装 / 卸载 ----------------
-def install(archive, game_dir, label=''):
+def install(archive, game_dir, label='', variant=None):
     """装。返回 (ok, 消息, 记录)。覆盖前先备份、再写 installed.json。"""
     game_dir = os.path.abspath(game_dir)
     if not os.path.isdir(game_dir):
         raise RuntimeError(f'游戏目录不存在：{game_dir}')
     mod_id = re.sub(r'[^\w.-]+', '_', os.path.splitext(os.path.basename(archive))[0])[:60]
+    if variant:
+        mod_id = (mod_id + '__' + re.sub(r'[^\w.-]+', '_', variant))[:90]
     installed = load_installed()
     if mod_id in installed:
         uninstall(mod_id, game_dir)            # 更新 = 先撤旧的，再装新的
         installed = load_installed()
 
-    tmp = tempfile.mkdtemp(prefix='modman-')
+    tmp, files, kind = _prepare(archive)
     try:
-        extract(archive, tmp)
-        files = _walk_files(tmp)
         rels = [r for _f, r in files]
         if not looks_like_mod(rels):
             raise RuntimeError('这个包不像 mod（没看到 reframework/ natives/ 这类目录，'
                                '也没有 .pak / modinfo.ini），为了不把游戏目录搞乱，没有装。')
-        max_pak = 0
-        for fn in os.listdir(game_dir):
-            m = PAK_RE.match(fn)
-            if m and m.group(3):
-                max_pak = max(max_pak, int(m.group(3)))
-
+        targets, _skipped = _targets_for(files, game_dir, variant)
         bakdir = os.path.join(STATE, 'backups', mod_id)
         rec = {'id': mod_id, 'label': label or mod_id, 'archive': os.path.abspath(archive),
+               'variant': variant or '',
                'installed_at': time.strftime('%Y-%m-%d %H:%M:%S'), 'files': [], 'backups': []}
-        for full, rel in files:
-            name = os.path.basename(rel)
-            if _skip(name):
-                continue
-            target = route_rel(rel)
-            if target is None:
-                if name.lower().endswith('.pak'):
-                    max_pak += 1
-                    target = f're_chunk_000.pak.patch_{max_pak:03d}.pak'
-                elif name.lower().endswith('.dll') and name.lower() in ROOT_DLL_OK:
-                    target = name
-                else:
-                    continue
-            if target in rec['files']:         # 同一个包里有重复路径就跳过
+        for t in targets:
+            target = t['rel']
+            if target in rec['files']:
                 continue
             dst = os.path.join(game_dir, target.replace('/', os.sep))
             os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -333,11 +375,12 @@ def install(archive, game_dir, label=''):
                 os.makedirs(os.path.dirname(b), exist_ok=True)
                 shutil.copy2(dst, b)
                 rec['backups'].append(target)
-            shutil.copy2(full, dst)
+            shutil.copy2(t['src'], dst)
             rec['files'].append(target)
         installed[mod_id] = rec
         save_installed(installed)
-        return True, f'装好了「{rec["label"]}」：{len(rec["files"])} 个文件（备份 {len(rec["backups"])} 个）', rec
+        tail = f'（分支「{variant}」）' if variant else ''
+        return True, f'装好了{tail}「{rec["label"]}」：{len(rec["files"])} 个文件（备份 {len(rec["backups"])} 个）', rec
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -447,21 +490,8 @@ def guess_version(name):
     return nums[-1] if nums else ''
 
 
-def diff_archive(archive, game_dir):
-    """这个包相对游戏目录是什么状态。
-
-    返回 {'status': 'same'|'update'|'new'|'unknown', 'changed': [...], 'missing': [...],
-          'extra_new': int, 'version': str, 'note': str}
-      same    包里的文件都在、大小都对上
-      update  有同名文件但大小不同（就是有新版本）
-      new     目标文件都不在（没装过）
-    """
-    try:
-        writes, skipped, note = plan(archive, game_dir)
-    except Exception as e:
-        return {'status': 'unknown', 'changed': [], 'missing': [], 'extra_new': 0,
-                'version': guess_version(os.path.basename(archive)),
-                'note': f'{type(e).__name__}: {e}'}
+def _diff_one(archive, game_dir, variant=None):
+    writes, _skipped, note = plan(archive, game_dir, variant)
     changed, missing, same = [], [], 0
     for w in writes:
         dst = os.path.join(game_dir, w['rel'].replace('/', os.sep))
@@ -476,12 +506,42 @@ def diff_archive(archive, game_dir):
     elif missing and same == 0:
         status = 'new'
     elif missing:
-        status = 'update'          # 装过一部分，补齐也算更新
+        status = 'update'
     else:
         status = 'same'
-    return {'status': status, 'changed': changed, 'missing': missing,
-            'extra_new': 0, 'version': guess_version(os.path.basename(archive)),
-            'note': note, 'total': len(writes), 'same': same}
+    return {'status': status, 'changed': changed, 'missing': missing, 'same': same,
+            'total': len(writes), 'note': note, 'variant': variant or ''}
+
+
+def diff_archive(archive, game_dir):
+    """这个包相对游戏目录是什么状态。有分支时：任一分支持平就算「已最新」。"""
+    ver = guess_version(os.path.basename(archive))
+    try:
+        vs = variants(archive)
+    except Exception as e:
+        return {'status': 'unknown', 'changed': [], 'missing': [], 'same': 0, 'total': 0,
+                'version': ver, 'note': f'{type(e).__name__}: {e}', 'variant': '', 'variants': []}
+    if not vs:
+        r = _diff_one(archive, game_dir)
+        r['version'] = ver
+        r['variants'] = []
+        return r
+    results = []
+    for v in vs:
+        r = _diff_one(archive, game_dir, v['name'])
+        r['name'] = v['name']
+        results.append(r)
+    same = [r for r in results if r['status'] == 'same']
+    pick = (same or results)[0]
+    out = dict(pick)
+    out['version'] = ver
+    out['variants'] = results
+    if same:
+        out['status'] = 'same'
+        out['note'] = f'分支「{same[0]["name"]}」已经和游戏一致'
+    else:
+        out['status'] = 'update' if any(r['status'] == 'update' for r in results) else 'new'
+    return out
 
 
 def list_mods(mods_dir):
@@ -491,7 +551,8 @@ def list_mods(mods_dir):
     for fn in sorted(os.listdir(mods_dir)):
         if fn.lower().endswith(MOD_EXT + ('.rar',)):
             p = os.path.join(mods_dir, fn)
-            out.append({'name': fn, 'path': p, 'size': os.path.getsize(p)})
+            out.append({'name': fn, 'path': p, 'size': os.path.getsize(p),
+                        'version': guess_version(fn)})
     return out
 
 

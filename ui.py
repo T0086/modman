@@ -31,6 +31,7 @@ class App(tk.Tk):
         self.cfg = core.load_cfg()
         self.mods = []
         self.status = {}          # 文件名 → same/update/new/unknown
+        self.index = {}           # 文件名 → 它会写的目标路径集合（右栏对应关系用）
         self._build()
 
     # ---------- 布局 ----------
@@ -143,13 +144,28 @@ class App(tk.Tk):
                 it['tracked'] = tracked
                 self.right_items.append(it)
                 mark = '可撤' if tracked else '手动'
-                self.lb_done.insert('end', f'[{mark}] {it["name"]}   ·  {it["detail"]}')
+                src = self._sources(it['path'])
+                extra = f'　← {src}' if src else ''
+                self.lb_done.insert('end', f'[{mark}] {it["name"]}   ·  {it["detail"]}{extra}')
             n_tracked = sum(1 for it in self.right_items if it['tracked'])
             self.set_status(f'{len(self.mods)} 个包 / 游戏里 {len(self.right_items)} 项'
                             f'（可撤 {n_tracked}、手动装 {len(self.right_items) - n_tracked}）')
         else:
             self.right_items = []
             self.set_status(f'{len(self.mods)} 个包 / 游戏目录还没填对')
+
+    def _sources(self, path):
+        """右栏这一项是左边的哪个包装的：按「目标路径前缀」反查。"""
+        p = path.lower().replace('\\', '/')
+        hits = []
+        for name, rels in getattr(self, 'index', {}).items():
+            if any(r == p or r.startswith(p + '/') for r in rels):
+                hits.append(name)
+        if not hits:
+            return ''
+        if len(hits) > 2:
+            return f'{hits[0]} 等 {len(hits)} 个包'
+        return ' + '.join(hits)
 
     def _sel_mod(self):
         s = self.lb_mods.curselection()
@@ -198,6 +214,11 @@ class App(tk.Tk):
             self.log('开始检查更新…')
             for m in mods:
                 try:
+                    try:
+                        ws, _sk, _n = core.plan(m['path'], game)
+                        self.index[m['name']] = {w['rel'].lower() for w in ws}
+                    except Exception:
+                        self.index[m['name']] = set()
                     d = core.diff_archive(m['path'], game)
                     self.status[m['name']] = d['status']
                     if d['status'] == 'update':
@@ -230,10 +251,48 @@ class App(tk.Tk):
         if d['status'] == 'same':
             messagebox.showinfo('已经是最新', f'「{m["name"]}」里的文件和游戏里完全一致，不用更新。')
             return
-        what = '没装过，要装吗' if d['status'] == 'new' else f'有 {len(d["changed"])} 个文件不一样，要更新吗'
-        if not messagebox.askyesno('确认更新', f'「{m["name"]}」{what}？\n\n覆盖前会备份，更新后能撤回。'):
+        variant = None
+        vs = d.get('variants') or []
+        if vs:
+            # 已经有一套和游戏一致，就不必再问；否则让人选
+            if d['status'] == 'same':
+                messagebox.showinfo('已经是最新',
+                                    f'「{m["name"]}」里有一套和游戏里完全一致：\n'
+                                    f'{d.get("variant", "")}\n\n要换另一套的话，用「安装」选。')
+                return
+            variant = self._pick_variant([{'name': r['name'], 'count': r['total']} for r in vs])
+            if not variant:
+                return
+        what = '没装过，要装吗' if d['status'] == 'new' else '有文件不一样，要更新吗'
+        if not messagebox.askyesno('确认更新',
+                                   f'「{m["name"]}」' + (f'（{variant}）' if variant else '') + f'{what}？\n\n'
+                                   f'覆盖前会备份，更新后能撤回。'):
             return
-        self.run_bg(self._do_install, m, game, False)
+        self.run_bg(self._do_install, m, game, False, variant)
+
+    def _pick_variant(self, vs):
+        """包里有好几套时，弹窗让人选。返回选中的名字；取消返回 None。"""
+        win = tk.Toplevel(self)
+        win.title('这个包里有好几套')
+        win.geometry('520x300')
+        win.transient(self)
+        ttk.Label(win, text='选要装的那一套：', padding=(12, 10, 12, 4)).pack(anchor='w')
+        var = tk.StringVar(value=vs[0]['name'])
+        for v in vs:
+            ttk.Radiobutton(win, text=f"{v['name']}　（{v['count']} 个文件）",
+                            value=v['name'], variable=var).pack(anchor='w', padx=16, pady=2)
+        out = {'name': None}
+
+        def ok():
+            out['name'] = var.get()
+            win.destroy()
+
+        bar = ttk.Frame(win)
+        bar.pack(side='bottom', fill='x', padx=12, pady=10)
+        ttk.Button(bar, text='装这一套', command=ok).pack(side='right')
+        ttk.Button(bar, text='取消', command=win.destroy).pack(side='right', padx=8)
+        self.wait_window(win)
+        return out['name']
 
     def install(self):
         m = self._sel_mod()
@@ -243,22 +302,33 @@ class App(tk.Tk):
         if not os.path.isdir(game):
             messagebox.showerror('游戏目录不对', f'这个目录不存在：{game}')
             return
+        variant = None
+        try:
+            vs = core.variants(m['path'])
+        except Exception as e:
+            messagebox.showerror('读不了这个包', f'{type(e).__name__}: {e}')
+            return
+        if vs:
+            variant = self._pick_variant(vs)
+            if not variant:
+                return
         dry = self.v_dry.get()
         if not dry and not messagebox.askyesno(
-                '确认安装', f'把「{m["name"]}」装进：\n{game}\n\n覆盖前会自动备份，之后能撤回。继续？'):
+                '确认安装', f'把「{m["name"]}」' + (f'（{variant}）' if variant else '')
+                + f'装进：\n{game}\n\n覆盖前会自动备份，之后能撤回。继续？'):
             return
-        self.run_bg(self._do_install, m, game, dry)
+        self.run_bg(self._do_install, m, game, dry, variant)
 
-    def _do_install(self, m, game, dry):
+    def _do_install(self, m, game, dry, variant=None):
         try:
             if dry:
-                writes, skipped, note = core.plan(m['path'], game)
+                writes, skipped, note = core.plan(m['path'], game, variant)
                 self.log(f'[干跑] {m["name"]}：{note}')
                 for w in writes:
                     self.log(f'   {"覆盖" if w["action"] == "overwrite" else "新增"} {w["rel"]}')
                 self.set_status('干跑完成，没写任何文件')
                 return
-            ok, msg, rec = core.install(m['path'], game)
+            ok, msg, rec = core.install(m['path'], game, variant=variant)
             self.log(('[装好] ' if ok else '[失败] ') + msg)
             for f in rec.get('files', [])[:60]:
                 self.log(f'   → {f}')
