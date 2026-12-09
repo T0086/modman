@@ -113,15 +113,34 @@ class App(tk.Tk):
         self.set_status('目录已保存')
 
     def refresh_all(self):
+        # 左栏：下载目录里的压缩包
         self.lb_mods.delete(0, 'end')
         self.mods = core.list_mods(self.v_mods.get().strip())
         for m in self.mods:
             self.lb_mods.insert('end', f'{m["name"]}   ·  {human(m["size"])}')
+        # 右栏：扫游戏目录看到的实际已装（不只看本程序的记录）
         self.lb_done.delete(0, 'end')
         self.inst = core.load_installed()
+        game = self.v_game.get().strip()
+        self.right_items = []
+        taken = set()
         for k, rec in self.inst.items():
-            self.lb_done.insert('end', f'{rec.get("label", k)}   ·  {len(rec.get("files", []))} 文件')
-        self.set_status(f'{len(self.mods)} 个包 / 已装 {len(self.inst)} 个')
+            for f in rec.get('files', []):
+                taken.add(f.lower())
+        if os.path.isdir(game):
+            for it in core.scan_game(game):
+                tracked = any(f == it['path'].lower() or f.startswith(it['path'].lower() + '/')
+                              for f in taken)
+                it['tracked'] = tracked
+                self.right_items.append(it)
+                mark = '可撤' if tracked else '手动'
+                self.lb_done.insert('end', f'[{mark}] {it["name"]}   ·  {it["detail"]}')
+            n_tracked = sum(1 for it in self.right_items if it['tracked'])
+            self.set_status(f'{len(self.mods)} 个包 / 游戏里 {len(self.right_items)} 项'
+                            f'（可撤 {n_tracked}、手动装 {len(self.right_items) - n_tracked}）')
+        else:
+            self.right_items = []
+            self.set_status(f'{len(self.mods)} 个包 / 游戏目录还没填对')
 
     def _sel_mod(self):
         s = self.lb_mods.curselection()
@@ -199,7 +218,24 @@ class App(tk.Tk):
         if not s:
             messagebox.showinfo('选一个', '先在右边选一个已装的')
             return
-        key = list(self.inst.keys())[s[0]]
+        item = self.right_items[s[0]]
+        if not item.get('tracked'):
+            messagebox.showinfo('撤不了这一项',
+                                f'「{item["name"]}」不是这个工具装的（没有安装记录），'
+                                f'所以不知道该还原成什么。\n\n它多半是手动或别的管理器装的；'
+                                f'要撤得手动删，或者先用这个工具重装一次接管它。')
+            return
+        # 找它属于哪条记录
+        key = None
+        for k, rec in self.inst.items():
+            for f in rec.get('files', []):
+                if f.lower() == item['path'].lower() or f.lower().startswith(item['path'].lower() + '/'):
+                    key = k
+                    break
+            if key:
+                break
+        if not key:
+            return
         rec = self.inst[key]
         if not messagebox.askyesno('确认卸载', f'撤掉「{rec.get("label", key)}」？\n会删掉它加的文件，并把覆盖过的还原回去。'):
             return

@@ -75,6 +75,77 @@ def save_installed(d):
 
 
 # ---------------- 解压 ----------------
+def _reg_path():
+    """从注册表里问 WinRAR 装哪了（比猜路径可靠）。"""
+    try:
+        import winreg
+    except Exception:
+        return []
+    out = []
+    for hive, sub in ((winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\WinRAR'),
+                      (winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\WOW6432Node\WinRAR'),
+                      (winreg.HKEY_CURRENT_USER, r'SOFTWARE\WinRAR')):
+        try:
+            with winreg.OpenKey(hive, sub) as k:
+                for name in ('exe64', 'exe32'):
+                    try:
+                        v = winreg.QueryValueEx(k, name)[0]
+                        if v:
+                            out.append(v)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return out
+
+
+def _drive_roots():
+    """找出这台机器上所有存在的盘根，别把路径写死。"""
+    roots = []
+    for letter in 'CDEFGH':
+        r = letter + ':\\'
+        if os.path.isdir(r):
+            roots.append(r)
+    return roots
+
+
+def find_extractor(kind):
+    """找 UnRAR.exe 或 7z.exe。找到返回路径，没有返回 ''。"""
+    names = (['UnRAR.exe', 'WinRAR.exe'] if kind == 'rar' else ['7z.exe', '7za.exe'])
+    cands = []
+    for reg in _reg_path():
+        d = os.path.dirname(reg)
+        cands += [os.path.join(d, n) for n in names]
+    for root in _drive_roots():
+        for sub in ('WinRAR', '7-Zip', 'Programs\\WinRAR', 'Programs\\7-Zip',
+                    'Program Files\\WinRAR', 'Program Files\\7-Zip',
+                    'Program Files (x86)\\WinRAR', 'Program Files (x86)\\7-Zip', ''):
+            for n in names:
+                cands.append(os.path.join(root, sub, n) if sub else os.path.join(root, n))
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    for n in names:                       # PATH 里也看一眼
+        c = shutil.which(n)
+        if c:
+            return c
+    return ''
+
+
+def _external(exe, archive, dest, kind):
+    """用外部解压器解到 dest。UnRAR 的目标目录要带反斜杠收尾。"""
+    import subprocess
+    if kind == 'rar':
+        args = [exe, 'x', '-y', '-o+', os.path.abspath(archive), os.path.abspath(dest) + os.sep]
+    else:
+        args = [exe, 'x', '-y', f'-o{os.path.abspath(dest)}', os.path.abspath(archive)]
+    pr = subprocess.run(args, capture_output=True, timeout=600,
+                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    if pr.returncode not in (0, 1):
+        msg = (pr.stdout or b'').decode('utf-8', 'replace') + (pr.stderr or b'').decode('utf-8', 'replace')
+        raise RuntimeError(f'外部解压器失败（{os.path.basename(exe)}，退出码 {pr.returncode}）：{msg.strip()[:200]}')
+
+
 def extract(archive, dest):
     low = archive.lower()
     if low.endswith('.zip'):
@@ -90,7 +161,17 @@ def extract(archive, dest):
             z.extractall(dest)
         return '7z'
     if low.endswith('.rar'):
-        raise RuntimeError('.rar 这里没有解压器（要 unrar），先把包转成 zip/7z 再装')
+        exe = find_extractor('rar')
+        if not exe:
+            raise RuntimeError('.rar 需要外部解压器：装了 WinRAR 或 7-Zip 就能自动用上，'
+                               '否则先把包转成 zip/7z')
+        _external(exe, archive, dest, 'rar')
+        return 'rar'
+    if low.endswith('.7z'):
+        exe = find_extractor('7z')       # 有 7z.exe 就先用它，比 py7zr 快
+        if exe:
+            _external(exe, archive, dest, '7z')
+            return '7z'
     raise RuntimeError(f'不认识的压缩格式：{os.path.basename(archive)}')
 
 
@@ -118,30 +199,48 @@ def _strip_common_prefix(rels):
     return 0
 
 
-def looks_like_mod(rels):
-    """这堆相对路径像不像一个游戏 mod？
+MOD_DIRS = {'reframework', 'natives', 'reframework_data', 'mods', '_storage_', 'd3d12'}
+SKIP_EXT = ('.txt', '.md', '.png', '.jpg', '.jpeg', '.url', '.ini')
+SKIP_BASE = {'readme', 'license', 'changelog', 'modinfo', 'title', 'memo', 'preview'}
 
-    判据只有一条宽线 + 一条窄线：
-      - 宽线：出现 reframework/ natives/ _storage_/ d3d12/ 这类 mod 目录 → 是 mod
-      - 窄线：根上就有 re_chunk_000*.pak → 是 pak 型 mod
-    根级 dll 本身**不算**：AIDA64、dnSpy、DiskGenius 这类软件包里全是根级 dll。
+
+def route_rel(rel):
+    """从包内路径里切出「相对游戏根」的那一段。
+
+    MyMod/reframework/autorun/a.lua      → reframework/autorun/a.lua
+    PERFECT Guard/natives/STM/x.sbnk     → natives/STM/x.sbnk     （多层包装也能切）
+    返回 None 表示这段路径不归 mod 目录管。
     """
+    parts = rel.replace('\\', '/').split('/')
+    for i, part in enumerate(parts):
+        if part.lower() in MOD_DIRS:
+            return '/'.join(parts[i:])
+    return None
+
+
+def looks_like_mod(rels):
+    """这堆相对路径像不像一个游戏 mod？"""
     for r in rels:
-        low = r.lower()
-        top = low.split('/', 1)[0]
-        if top in PASSTHRU or low.startswith('reframework/') or low.startswith('natives/'):
+        low = r.lower().replace('\\', '/')
+        if route_rel(low):
             return True
-        if os.path.basename(low) in ROOT_DLL_OK:
+        base = os.path.basename(low)
+        if base == 'modinfo.ini' or base in ROOT_DLL_OK:
             return True
-        if PAK_RE.match(os.path.basename(low)):
+        if low.endswith('.pak') and base != 'modinfo.ini':
             return True
     return False
 
 
-def plan(archive, game_dir):
-    """返回 (要写入的 [(src, 目标相对路径, 动作)], 忽略的 [rel], 说明)。
+def _skip(name):
+    base = os.path.splitext(name)[0].lower()
+    return base in SKIP_BASE or name.lower().endswith(SKIP_EXT)
 
-    动作：new（目标不存在）/ overwrite（会覆盖，先备份）/ pak#（pak 自动编号）
+
+def plan(archive, game_dir):
+    """算出这个包会写哪些文件、分别覆盖还是新增。不动磁盘上的游戏目录。
+
+    返回 (writes, skipped, note)；writes 每条带 rel / size / action。
     """
     tmp = tempfile.mkdtemp(prefix='modman-')
     try:
@@ -150,12 +249,9 @@ def plan(archive, game_dir):
         if not files:
             return [], [], '压缩包是空的'
         rels = [r for _f, r in files]
-        strip = _strip_common_prefix(rels)
-        rels2 = [('/'.join(r.split('/')[strip:]) if strip else r) for r in rels]
-        if not looks_like_mod(rels2):
+        if not looks_like_mod(rels):
             return [], [], ('这个包不像 mod：没看到 reframework/ natives/ _storage_/ 这类目录，'
-                            '也没有 re_chunk_000 的 pak。可能是别的软件的安装包，先别装。')
-        # pak 编号：看游戏根里现有最大编号
+                            '也没有 .pak / modinfo.ini / dinput8.dll。可能是别的软件的安装包，先别装。')
         max_pak = 0
         for fn in os.listdir(game_dir):
             m = PAK_RE.match(fn)
@@ -163,39 +259,24 @@ def plan(archive, game_dir):
                 max_pak = max(max_pak, int(m.group(3)))
         writes, skipped = [], []
         for full, rel in files:
-            parts = rel.split('/')
-            r2 = '/'.join(parts[strip:]) if strip else rel
-            top = r2.split('/', 1)[0].lower()
-            name = os.path.basename(r2)
-            base = os.path.splitext(name)[0].lower()
-            # 明显的杂物
-            if base in ('readme', 'license', 'changelog') or name.lower().endswith(('.txt', '.md', '.png', '.jpg', '.url')):
-                skipped.append(r2)
+            name = os.path.basename(rel)
+            if _skip(name):
+                skipped.append(rel)
                 continue
-            if top in PASSTHRU or r2.count('/') >= 1 and top in PASSTHRU:
-                target = r2
-            elif PAK_RE.match(name) or name.lower().endswith('.pak'):
-                max_pak += 1
-                target = f're_chunk_000.pak.patch_{max_pak:03d}.pak'
-            elif name.lower().endswith('.dll'):
-                # 只有「同时带着 mod 目录」的包，根级 dll 才算 mod 自带（比如 REFramework 本体）；
-                # 纯一堆 dll 的包是软件安装包，不能往游戏里铺。
-                if not (any(x.lower().split('/')[0] in PASSTHRU for x in rels2)
-                        or name.lower() in ROOT_DLL_OK):
-                    skipped.append(r2)
+            target = route_rel(rel)
+            if target is None:
+                if name.lower().endswith('.pak'):
+                    max_pak += 1
+                    target = f're_chunk_000.pak.patch_{max_pak:03d}.pak'
+                elif name.lower().endswith('.dll') and name.lower() in ROOT_DLL_OK:
+                    target = name
+                else:
+                    skipped.append(rel)
                     continue
-                target = name
-            elif top == 'reframework' or r2.lower().startswith('reframework/'):
-                target = r2
-            else:
-                skipped.append(r2)
-                continue
             dst = os.path.join(game_dir, target.replace('/', os.sep))
             writes.append({'src': full, 'rel': target, 'size': os.path.getsize(full),
                            'action': 'overwrite' if os.path.exists(dst) else 'new'})
         note = f'{kind}：{len(writes)} 个文件会写入，{len(skipped)} 个忽略'
-        if strip:
-            note += f'（剥掉了外层目录「{rels[0].split("/")[0]}」）'
         return writes, skipped, note
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -203,7 +284,7 @@ def plan(archive, game_dir):
 
 # ---------------- 安装 / 卸载 ----------------
 def install(archive, game_dir, label=''):
-    """装。返回 (ok, 消息, 记录)。会先备份、再写 installed.json。"""
+    """装。返回 (ok, 消息, 记录)。覆盖前先备份、再写 installed.json。"""
     game_dir = os.path.abspath(game_dir)
     if not os.path.isdir(game_dir):
         raise RuntimeError(f'游戏目录不存在：{game_dir}')
@@ -218,11 +299,9 @@ def install(archive, game_dir, label=''):
         extract(archive, tmp)
         files = _walk_files(tmp)
         rels = [r for _f, r in files]
-        strip = _strip_common_prefix(rels)
-        rels2 = [('/'.join(r.split('/')[strip:]) if strip else r) for r in rels]
-        if not looks_like_mod(rels2):
-            raise RuntimeError('这个包不像 mod（没看到 reframework/ natives/ 这类目录，也没有 re_chunk_000 的 pak），'
-                               '为了不把游戏目录搞乱，没有装。')
+        if not looks_like_mod(rels):
+            raise RuntimeError('这个包不像 mod（没看到 reframework/ natives/ 这类目录，'
+                               '也没有 .pak / modinfo.ini），为了不把游戏目录搞乱，没有装。')
         max_pak = 0
         for fn in os.listdir(game_dir):
             m = PAK_RE.match(fn)
@@ -233,24 +312,19 @@ def install(archive, game_dir, label=''):
         rec = {'id': mod_id, 'label': label or mod_id, 'archive': os.path.abspath(archive),
                'installed_at': time.strftime('%Y-%m-%d %H:%M:%S'), 'files': [], 'backups': []}
         for full, rel in files:
-            parts = rel.split('/')
-            r2 = '/'.join(parts[strip:]) if strip else rel
-            top = r2.split('/', 1)[0].lower()
-            name = os.path.basename(r2)
-            base = os.path.splitext(name)[0].lower()
-            if base in ('readme', 'license', 'changelog') or name.lower().endswith(('.txt', '.md', '.png', '.jpg', '.url')):
+            name = os.path.basename(rel)
+            if _skip(name):
                 continue
-            if top in PASSTHRU:
-                target = r2
-            elif name.lower().endswith('.pak'):
-                max_pak += 1
-                target = f're_chunk_000.pak.patch_{max_pak:03d}.pak'
-            elif name.lower().endswith('.dll'):
-                if not (any(x.lower().split('/')[0] in PASSTHRU for x in rels2)
-                        or name.lower() in ROOT_DLL_OK):
+            target = route_rel(rel)
+            if target is None:
+                if name.lower().endswith('.pak'):
+                    max_pak += 1
+                    target = f're_chunk_000.pak.patch_{max_pak:03d}.pak'
+                elif name.lower().endswith('.dll') and name.lower() in ROOT_DLL_OK:
+                    target = name
+                else:
                     continue
-                target = name
-            else:
+            if target in rec['files']:         # 同一个包里有重复路径就跳过
                 continue
             dst = os.path.join(game_dir, target.replace('/', os.sep))
             os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -301,6 +375,53 @@ def uninstall(mod_id, game_dir):
     installed.pop(mod_id, None)
     save_installed(installed)
     return True, f'撤掉了「{rec.get("label")}」：删 {gone} 个、还原 {restored} 个'
+
+
+def scan_game(game_dir):
+    """扫游戏目录，看「实际装了什么」。不依赖本程序的安装记录——手动装的也要看得见。
+
+    分几类：
+      script   reframework/autorun 下的东西（目录=一个 mod，单个 lua 也算一个）
+      loose    natives/ 下的松散文件（按顶层子目录归堆）
+      loader   根上的 d8/框架 dll
+      pak      根上的 re_chunk 补丁
+    """
+    out = []
+    auto = os.path.join(game_dir, 'reframework', 'autorun')
+    if os.path.isdir(auto):
+        for n in sorted(os.listdir(auto)):
+            full = os.path.join(auto, n)
+            if os.path.isdir(full):
+                cnt = sum(len(f) for _r, _d, f in os.walk(full))
+                out.append({'kind': 'script', 'name': n, 'path': f'reframework/autorun/{n}',
+                            'detail': f'{cnt} 个文件'})
+            else:
+                out.append({'kind': 'script', 'name': n, 'path': f'reframework/autorun/{n}',
+                            'detail': f'{os.path.getsize(full)} B'})
+    nat = os.path.join(game_dir, 'natives')
+    if os.path.isdir(nat):
+        for sub in sorted(os.listdir(nat)):
+            full = os.path.join(nat, sub)
+            cnt = sum(len(f) for _r, _d, f in os.walk(full)) if os.path.isdir(full) else 1
+            out.append({'kind': 'loose', 'name': sub, 'path': f'natives/{sub}',
+                        'detail': f'{cnt} 个文件'})
+    paks, pak_bytes = 0, 0
+    for n in sorted(os.listdir(game_dir)):
+        low = n.lower()
+        full = os.path.join(game_dir, n)
+        if not os.path.isfile(full):
+            continue
+        if low in ('dinput8.dll', 'd3d11.dll', 'dxgi.dll', 'winmm.dll'):
+            out.append({'kind': 'loader', 'name': n, 'path': n,
+                        'detail': f'{os.path.getsize(full)/1024/1024:.1f} MB'})
+        elif low.endswith('.pak') and 'patch' in low:
+            paks += 1
+            pak_bytes += os.path.getsize(full)
+    if paks:      # 几十个 pak 全列出来会淹掉右栏，聚成一行
+        out.append({'kind': 'pak', 'name': f'{paks} 个 pak 补丁',
+                    'path': 're_chunk_000.pak.patch_*.pak',
+                    'detail': f'合计 {pak_bytes/1024/1024/1024:.1f} GB'})
+    return out
 
 
 def list_mods(mods_dir):
