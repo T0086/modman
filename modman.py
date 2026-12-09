@@ -25,9 +25,24 @@ import tempfile
 import time
 import zipfile
 
-# 跟着程序走：源码运行 = modman.py 所在目录；打包成 exe（PyInstaller 会给 sys.frozen）= exe 所在目录
-APP_DIR = (os.path.dirname(os.path.abspath(sys.executable))
-           if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__)))
+def _resolve_app_dir():
+    """家目录：源码运行 = 本文件所在目录；打包成 exe = exe 所在目录，
+    但如果 exe 旁边有 home.txt，就按里面写的走（config.json / state 只留一份）。"""
+    if not getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(__file__))
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    marker = os.path.join(exe_dir, 'home.txt')
+    try:
+        if os.path.isfile(marker):
+            home = open(marker, encoding='utf-8-sig').read().strip()
+            if home and os.path.isdir(home):
+                return home
+    except Exception:
+        pass
+    return exe_dir
+
+
+APP_DIR = _resolve_app_dir()
 STATE = os.path.join(APP_DIR, 'state')
 CFG = os.path.join(APP_DIR, 'config.json')
 
@@ -291,6 +306,9 @@ def variants(archive):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+PAK_MAX = 999          # re_chunk_000.pak.patch_NNN 的上限，超了就不该再装
+
+
 def _targets_for(files, game_dir, variant=None):
     """把 (full, rel) 列表算成目标清单。variant 给了就只取那个顶层目录下的。"""
     max_pak = 0
@@ -311,6 +329,10 @@ def _targets_for(files, game_dir, variant=None):
         if target is None:
             if name.lower().endswith('.pak'):
                 max_pak += 1
+                if max_pak > PAK_MAX:
+                    raise RuntimeError(
+                        f'pak 补丁编号到上限了（{PAK_MAX}）。先把旧的补丁清掉再装，'
+                        f'不然会盖掉之前那些 mod。')
                 target = f're_chunk_000.pak.patch_{max_pak:03d}.pak'
             elif name.lower().endswith('.dll') and name.lower() in ROOT_DLL_OK:
                 target = name
@@ -397,6 +419,113 @@ def install(archive, game_dir, label='', variant=None):
         return True, msg, rec
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _archive_mod_id(archive, variant=None):
+    mid = re.sub(r'[^\w.-]+', '_', os.path.splitext(os.path.basename(archive))[0])[:60]
+    if variant:
+        mid = (mid + '__' + re.sub(r'[^\w.-]+', '_', variant))[:90]
+    return mid
+
+
+def batch_plan(archives, game_dir, variants=None):
+    """预检：不动游戏目录，只说清楚每个包会做什么、会跟谁撞。
+
+    返回 {'items': [...], 'paks_needed': n, 'conflicts': [(rel, [包名...])], 'ok': bool}
+    """
+    variants = variants or {}
+    items, owners = [], {}
+    paks_needed = 0
+    # 预检要模拟「排队」：编号从当前最大值开始一个个往后发，否则每个包都显示同一个号
+    max_pak_now = 0
+    for fn in os.listdir(game_dir):
+        m = PAK_RE.match(fn)
+        if m and m.group(3):
+            max_pak_now = max(max_pak_now, int(m.group(3)))
+    run_pak = max_pak_now
+    for a in archives:
+        v = variants.get(a)
+        name = os.path.basename(a)
+        item = {'archive': a, 'name': name, 'mod_id': _archive_mod_id(a, v),
+                'ok': False, 'note': '', 'writes': [], 'paks': 0, 'reason': ''}
+        try:
+            writes, _sk, note = plan(a, game_dir, v)
+            if not writes:
+                item['reason'] = note or '没有可写的文件'
+            else:
+                item['ok'] = True
+                item['note'] = note
+                rels = []
+                npak = 0
+                for w in writes:
+                    rel = w['rel']
+                    if rel.lower().endswith('.pak') and rel.lower().startswith('re_chunk_000'):
+                        run_pak += 1
+                        npak += 1
+                        rel = f're_chunk_000.pak.patch_{run_pak:03d}.pak'
+                    rels.append(rel)
+                item['writes'] = rels
+                item['paks'] = npak
+                paks_needed += npak
+                for w, rel in zip(writes, rels):
+                    owners.setdefault(rel.lower(), []).append(name)
+        except Exception as e:
+            item['reason'] = f'{type(e).__name__}: {e}'
+            item['blocked_by_pak_cap'] = '上限' in str(e)
+            # 就算算不出完整清单，也把「这个包里有几个 pak」数出来，报给用户看
+            try:
+                tmp, files, _kind = _prepare(a)
+                try:
+                    n = sum(1 for _f, r in files if r.lower().endswith('.pak'))
+                finally:
+                    shutil.rmtree(tmp, ignore_errors=True)
+                item['paks'] = n
+                paks_needed += n
+            except Exception:
+                pass
+        items.append(item)
+
+    conflicts = [(rel, names) for rel, names in owners.items() if len(names) > 1]
+    capped = any(i.get('blocked_by_pak_cap') for i in items)
+    fits = (max_pak_now + paks_needed <= PAK_MAX) and not capped
+    return {'items': items, 'paks_needed': paks_needed, 'paks_used': max_pak_now,
+            'fits': fits, 'conflicts': conflicts,
+            'ok': bool(items) and all(i['ok'] for i in items) and fits}
+
+
+def install_many(archives, game_dir, variants=None, on_step=None, should_stop=None):
+    """排队装：串行、单包事务。
+
+    返回 {'results': [...], 'ok': n, 'failed': n, 'stopped': bool}
+    """
+    variants = variants or {}
+    pre = batch_plan(archives, game_dir, variants)
+    if not pre['fits']:
+        raise RuntimeError(
+            f'pak 补丁编号不够：现在已经用到 {pre["paks_used"]}，这批还要 {pre["paks_needed"]} 个'
+            f'（上限 {PAK_MAX}）。先清掉旧补丁再排队。')
+    total = len(archives)
+    results = []
+    stopped = False
+    for i, a in enumerate(archives, 1):
+        if should_stop and should_stop():
+            stopped = True
+            break
+        name = os.path.basename(a)
+        if on_step:
+            on_step('start', i, total, name, None)
+        try:
+            ok, msg, rec = install(a, game_dir, variant=variants.get(a))
+            results.append({'archive': a, 'name': name, 'ok': ok, 'msg': msg})
+            if on_step:
+                on_step('done', i, total, name, {'ok': ok, 'msg': msg})
+        except Exception as e:
+            msg = f'{type(e).__name__}: {e}'
+            results.append({'archive': a, 'name': name, 'ok': False, 'msg': msg})
+            if on_step:
+                on_step('error', i, total, name, {'ok': False, 'msg': msg})
+    ok_n = sum(1 for r in results if r['ok'])
+    return {'results': results, 'ok': ok_n, 'failed': len(results) - ok_n, 'stopped': stopped}
 
 
 def uninstall(mod_id, game_dir):
@@ -971,6 +1100,44 @@ if __name__ == '__main__':
             err = f"  （{r['error']}）" if r.get('error') else ''
             print(f'{line}  本地 {r["local"] or "?"}{extra}  {name}{err}')
         sys.exit(0)
+    if '--install-many' in sys.argv:
+        i = sys.argv.index('--install-many')
+        args = []
+        for a in sys.argv[i + 1:]:
+            if a.startswith('--'):
+                break
+            args.append(a)
+        cfg = load_cfg()
+        game_dir = cfg.get('game') or ''
+        if not game_dir or not os.path.isdir(game_dir):
+            print('游戏目录没配或不存在，先打开界面设一次，或者写进 config.json 的 game')
+            sys.exit(2)
+        pre = batch_plan(args, game_dir)
+        print(f'预检：要装 {len(args)} 个，现有 pak 最高 {pre["paks_used"]}，'
+              f'这批还要 {pre["paks_needed"]} 个（上限 {PAK_MAX}）')
+        for it in pre['items']:
+            print(('  可以  ' if it['ok'] else '  不行  ') + it['name']
+                  + ('' if it['ok'] else '  ' + it['reason']))
+        if pre['conflicts']:
+            print('  有文件会被多个包先后写：')
+            for rel, names in pre['conflicts'][:10]:
+                print(f'    {rel}  <- {", ".join(names)}')
+        if not pre['ok']:
+            print('预检没全过，先处理上面的问题')
+            sys.exit(1)
+
+        def step(kind, i, total, name, res):
+            if kind == 'start':
+                print(f'[{i}/{total}] {name} ...')
+            elif kind == 'done':
+                print(('  装好  ' if res['ok'] else '  失败  ') + res['msg'])
+            else:
+                print('  出错  ' + res['msg'])
+
+        out = install_many(args, game_dir, on_step=step)
+        print(f'结束：成功 {out["ok"]}，失败 {out["failed"]}')
+        sys.exit(0 if out['failed'] == 0 else 1)
+
     if '--install' in sys.argv:
         i = sys.argv.index('--install')
         cfg = load_cfg()

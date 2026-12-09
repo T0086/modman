@@ -117,6 +117,13 @@ class App(tk.Tk):
         super().__init__()
         self.overrideredirect(True)          # 去掉系统标题栏，自己画（见 _build_header）
         self.title('modman')
+        try:                                  # 任务栏/标题图标用自己画的
+            ico = os.path.join(core.APP_DIR, 'modman.ico')
+            if os.path.isfile(ico):
+                self.iconbitmap(ico)
+                self.iconbitmap(default=ico)
+        except Exception:
+            pass
         self.geometry('1080x700+120+90')
         self.minsize(940, 580)
         self.cfg = core.load_cfg()
@@ -130,6 +137,33 @@ class App(tk.Tk):
         self._theme()
         self._build()
         self.after(120, self._dark_titlebar)
+        self.after(80, self._show_in_taskbar)   # 自绘标题栏的窗要抖一下才回任务栏
+
+    def _show_in_taskbar(self):
+        """自绘标题栏(overrideredirect)的窗默认不进任务栏：手动换扩展样式。"""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            u = ctypes.windll.user32
+            GWL_EXSTYLE = -20
+            WS_EX_TOOLWINDOW = 0x00000080
+            WS_EX_APPWINDOW = 0x00040000
+            SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_FRAMECHANGED = 0x1, 0x2, 0x4, 0x20
+
+            h = self.winfo_id()
+            parent = u.GetParent(h)
+            while parent:                    # 一路往上找到顶层窗口
+                h = parent
+                parent = u.GetParent(h)
+
+            u.GetWindowLongPtrW.restype = ctypes.c_longlong
+            ex = u.GetWindowLongPtrW(h, GWL_EXSTYLE)
+            ex = (ex & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+            u.SetWindowLongPtrW(h, GWL_EXSTYLE, ctypes.c_longlong(ex))
+            u.SetWindowPos(h, 0, 0, 0, 0, 0,
+                           SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED)
+        except Exception:
+            pass
 
     # ---------- 主题 ----------
     def _dark_titlebar(self):
@@ -183,11 +217,11 @@ class App(tk.Tk):
                selectbackground=[('readonly', c['field'])],
                selectforeground=[('readonly', c['fg'])])
 
-    def _listbox(self, parent):
+    def _listbox(self, parent, selectmode='browse'):
         c = self.c
         return tk.Listbox(parent, bg=c['listbg'], fg=c['fg'], selectbackground=c['sel'],
                           selectforeground=c['sel_fg'], highlightthickness=0, borderwidth=0,
-                          activestyle='none', exportselection=False)
+                          activestyle='none', exportselection=False, selectmode=selectmode)
 
     # ---------- 布局 ----------
     def _build_header(self):
@@ -290,7 +324,7 @@ class App(tk.Tk):
         left.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
         left.rowconfigure(0, weight=1)
         left.columnconfigure(0, weight=1)
-        self.lb_mods = self._listbox(left)
+        self.lb_mods = self._listbox(left, selectmode='extended')
         self.lb_mods.grid(row=0, column=0, sticky='nsew')
         sb = ThinScrollbar(left, self.c, command=self.lb_mods.yview)
         self._scrollbars.append(sb)
@@ -562,11 +596,15 @@ class App(tk.Tk):
         self.lf_right.configure(text=f'已装 {installed}/{total}（卸载 = 删我加的、还原我覆盖的）')
 
     def _sel_mod(self):
-        s = self.lb_mods.curselection()
-        if not s:
-            messagebox.showinfo('选一个', '先在左边选一个压缩包')
-            return None
-        return self.mods[s[0]]
+        ms = self._sel_mods()
+        return ms[0] if ms else None
+
+    def _sel_mods(self):
+        idx = self.lb_mods.curselection()
+        if not idx:
+            messagebox.showinfo('选一个', '先在左边选压缩包（按住 Ctrl 可以选多个）')
+            return []
+        return [self.mods[i] for i in idx if i < len(self.mods)]
 
     # ---------- 预览 / 安装 ----------
     def preview(self):
@@ -622,13 +660,16 @@ class App(tk.Tk):
         return out['name']
 
     def install(self):
-        m = self._sel_mod()
-        if not m:
+        picked = self._sel_mods()
+        if not picked:
             return
         game = self.v_game.get().strip()
         if not os.path.isdir(game):
             messagebox.showerror('游戏目录不对', f'这个目录不存在：{game}')
             return
+        if len(picked) > 1:
+            return self.install_batch(picked, game)
+        m = picked[0]
         variant = None
         try:
             vs = core.variants(m['path'])
@@ -645,6 +686,98 @@ class App(tk.Tk):
                 + f'装进：\n{game}\n\n覆盖前会自动备份，之后能撤回。继续？'):
             return
         self.run_bg(self._do_install, m, game, dry, variant)
+
+    def install_batch(self, picked, game):
+        """多个包排队装：先预检（要几个 pak 号、谁跟谁撞），再串行执行。"""
+        archives = [m['path'] for m in picked]
+        by_name = {m['name']: m for m in picked}
+        try:
+            pre = core.batch_plan(archives, game)
+        except Exception as e:
+            messagebox.showerror('预检失败', f'{type(e).__name__}: {e}')
+            return
+
+        win = tk.Toplevel(self)
+        win.title('排队安装')
+        win.configure(bg=self.c['bg'])
+        win.transient(self)
+        win.grab_set()
+        tk.Label(win, text=f'要装 {len(archives)} 个包，一个接一个（串行排队）',
+                 bg=self.c['bg'], fg=self.c['fg']).pack(anchor='w', padx=12, pady=(12, 4))
+        head = (f'现有 pak 补丁最高编号 {pre["paks_used"]}；这批还要 {pre["paks_needed"]} 个'
+                f'（上限 {core.PAK_MAX}）')
+        tk.Label(win, text=head, bg=self.c['bg'], fg=self.c['sub']).pack(anchor='w', padx=12)
+        if not pre['fits']:
+            tk.Label(win, text='编号不够，装到一半会停——先清掉旧补丁', bg=self.c['bg'],
+                     fg='#e06060').pack(anchor='w', padx=12, pady=(4, 0))
+
+        box = tk.Text(win, height=min(16, 4 + len(archives)), width=68, bg=self.c['listbg'],
+                      fg=self.c['fg'], relief='flat', wrap='none')
+        box.pack(fill='both', expand=True, padx=12, pady=8)
+        for it in pre['items']:
+            if not it['ok']:
+                box.insert('end', f'X {it["name"]}\n    {it["reason"]}\n')
+            else:
+                box.insert('end', f'OK {it["name"]}  （{it["paks"]} 个 pak 编号）\n')
+                for rel in it['writes'][:6]:
+                    box.insert('end', f'    -> {rel}\n')
+                if len(it['writes']) > 6:
+                    box.insert('end', f'    ...另有 {len(it["writes"]) - 6} 个文件\n')
+        if pre['conflicts']:
+            box.insert('end', '\n这些文件会被多个包同时写，后装的盖掉前面的：\n')
+            for rel, names in pre['conflicts'][:12]:
+                box.insert('end', f'  {rel}\n    <- {", ".join(names)}\n')
+        box.configure(state='disabled')
+
+        ok_items = [it for it in pre['items'] if it['ok']]
+        runnable = bool(ok_items) and pre['fits']
+        choice = {'go': False, 'dry': False}
+        bar = ttk.Frame(win)
+        bar.pack(side='bottom', fill='x', padx=12, pady=10)
+
+        def go(dry=False):
+            choice['go'] = True
+            choice['dry'] = dry
+            win.destroy()
+
+        ttk.Button(bar, text='开始排队', command=go,
+                   state=('normal' if runnable else 'disabled')).pack(side='right')
+        ttk.Button(bar, text='只预览', command=lambda: go(True)).pack(side='right', padx=8)
+        ttk.Button(bar, text='取消', command=win.destroy).pack(side='right')
+        self.wait_window(win)
+        if not choice['go'] or not runnable:
+            return
+        if choice['dry']:
+            for it in ok_items:
+                self.log(f'[预览] {it["name"]}：{it["note"]}')
+            self.set_status('预览完成，没写任何文件')
+            return
+        self._batch_stop = False
+        self.run_bg(self._do_install_many, [by_name[it['name']] for it in ok_items], game)
+
+    def _do_install_many(self, mods, game):
+        archives = [m['path'] for m in mods]
+        self.log(f'=== 排队安装 {len(archives)} 个包 ===')
+
+        def step(kind, i, total, name, res):
+            if kind == 'start':
+                self.log(f'[{i}/{total}] 正在装 {name} ...')
+            elif kind == 'done':
+                self.log(('[装好] ' if res['ok'] else '[失败] ') + f'{name}：{res["msg"]}')
+            else:
+                self.log(f'[出错] {name}：{res["msg"]}')
+
+        try:
+            out = core.install_many(archives, game, on_step=step,
+                                    should_stop=lambda: getattr(self, '_batch_stop', False))
+            self.log(f'=== 排队结束：成功 {out["ok"]}，失败 {out["failed"]}'
+                     + ('，中途停了' if out['stopped'] else '') + ' ===')
+            self.set_status(f'排队装完：成功 {out["ok"]} / 共 {len(archives)}')
+        except Exception as e:
+            self.log(f'[出错] 排队安装中断：{type(e).__name__}: {e}')
+            self.set_status('排队安装中断，看日志')
+        finally:
+            self.after(0, self.refresh_all)
 
     def _do_install(self, m, game, dry, variant=None):
         try:

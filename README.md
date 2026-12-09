@@ -1,29 +1,30 @@
-# modman
+# modman —— 装 mod、能撤回
 
-> 作者：空游 & T0086 · 2026（代码与文档：空游；想法与需求：T0086）
+> 代码与文档：空游 · 需求：KJ（2026-12-09）
 
-把「从网上下载的 mod 压缩包」按包内路径铺进游戏目录，**覆盖前先备份，随时能撤回**。
-专为「游戏用 REFramework / 松散文件（loose files）加载 mod」这类场景写的，界面是 tkinter，零第三方依赖（.7z 需要 `py7zr`）。
+给「从网上下 mod 再手动解压到游戏目录」这件事做一个能撤的按钮。两个目录：一个放下载的压缩包，
+一个是游戏根目录；点安装，它按压缩包里的路径铺进去，覆盖前先备份，随时能撤干净。
 
 ## 它做什么
 
 | 事 | 怎么做 |
 |---|---|
-| 认路径 | 包内有 `reframework/`、`natives/`、`_storage_/`、`d3d12/` 就照原样铺到游戏根；根上的 `re_chunk_000*.pak` 自动编号成 `patch_NNN` |
-| 剥包装层 | 压缩包整体套了一层文件夹（`MyMod/reframework/...`）会自动剥掉那一层 |
-| 备份 | 覆盖前把原文件复制到 `state/backups/<mod>/`，卸载时还原 |
-| 撤回 | 删掉自己加的文件、还原自己覆盖的文件；只动安装记录里记过的 |
+| 认路径 | 有 `reframework/`、`natives/`、`_storage_/`、`d3d12/` 就照原样铺到游戏根；根上的 `re_chunk_000*.pak` 自动编号成 `patch_NNN` |
+| 剥包装层 | 压缩包整体套了一层文件夹（`MyMod/reframework/...`）会自动剥掉 |
+| 备份 | 覆盖前把原文件复制到 `state\backups\<mod>\`，卸载时还原 |
+| 撤回 | 删掉自己加的文件、还原自己覆盖的文件；只动安装记录里记过的，不碰别的 |
 | 更新 | 同一个包再装一次 = 先撤旧的再装新的，不会叠出两份记录 |
 | 干跑 | 只列「会写什么、覆盖还是新增」，一个字节都不写 |
-| 格式 | `.zip`（内置）、`.7z`（`pip install py7zr`）；`.rar` 需要外部解压器，会明说 |
+| 压缩格式 | `.zip`（内置）、`.7z`（py7zr）；`.rar` 没有解压器，会明说并让你转换 |
 
-## 一道闸
+## 一道闸（重要）
 
-规则本来是「任何 `.dll` 放游戏根、任何 `.pak` 都编号」。实测发现这会把**其他软件的安装包**
-（跑分工具、反编译工具之类）也认成 mod，计划往游戏目录里铺几百个 dll。
+第一版规则是「任何 `.dll` 放游戏根、任何 `.pak` 都编号」。2026-12-09 拿他 Downloads 里 11 个包干跑，
+发现 **AIDA64、dnSpy、DiskGenius、MSI Afterburner 全被当成 mod**，计划把 19~779 个 dll 铺进游戏目录。
 
-现在的判据：包内必须出现 `reframework/` `natives/` `_storage_/` `d3d12/` 之一，或根上有 `re_chunk_000*.pak`，
-或根上有 `dinput8.dll`（REFramework 的发布包就只有一个 `dinput8.dll`）。否则标「这个包不像 mod」直接拒装。
+现在的判据：**必须看到 `reframework/` `natives/` `_storage_/` `d3d12/` 之一，或者 `re_chunk_000*.pak`**，
+否则标「这个包不像 mod」直接拒装。根级 dll 只有在包**同时**带 mod 目录时才复制（REFramework 本体属于这种）。
+修前 11 个软件包全被认成 mod，修后全部拒装；两个演示 mod 正常通过。
 
 ## 解压器（.rar）
 
@@ -111,47 +112,90 @@ Windows 的文件名不区分大小写，所以它们指向同一个目标文件
 - 限流：Nexus 按小时和按天都有额度，超了会返回 429，工具会明说「被限流了」
 - 不做的事：不替你下载。Nexus 的下载链接对非会员要网页授权，这里只告诉你「有新版本了」并给出页面地址
 
-## 用法
+## 怎么跑
 
-```bash
-python modman.py
+```
+D:\DeepSeek\local\pyenv\Scripts\pythonw.exe D:\DeepSeek\local\modman\modman.py
 ```
 
-1. 上面填两个目录：**mod 压缩包目录** 和 **游戏根目录**（会存进 `config.json`）
-2. 左边列出压缩包：双击 = 干跑；选中后点「安装」真装（默认确认一次）
-3. 右边是已装列表：`卸载选中` / `全部撤回`
-4. 日志区会写清楚每个文件去了哪
-
-自测（不碰真实游戏目录，全在临时目录里跑）：
-
-```bash
-python modman.py --selftest
-```
-
-命令行装：
-
-```bash
-python modman.py --install "X:/mods/SomeMod.zip" "X:/Games/GameName"
-```
+- 界面上先选两个目录（会存进 `config.json`）
+- 双击左边的包 = 干跑；`安装` 按钮真装（默认会问一次）
+- 右边是已装列表：`卸载选中` / `全部撤回`
+- 自测：`python modman.py --selftest`（16 项：剥层、忽略杂物、覆盖备份、更新不叠记录、撤回还原）
 
 ## 目录
 
 ```
-modman.py          认路径 / 装 / 撤 / 干跑 / 自测
-ui.py              tkinter 界面
-config.example.json  复制成 config.json 再填
-state/installed.json 装了什么（真相文件）
-state/backups/<mod>/ 被覆盖的原文件
+modman\
+  modman.py          认路径 / 装 / 撤 / 干跑 / 自测
+  ui.py              tkinter 界面
+  config.json        两个目录
+  mods-inbox\        默认放压缩包的地方（可以换成你自己的）
+  state\installed.json     装了什么（真相文件）
+  state\backups\<mod>\     被覆盖的原文件
 ```
 
 ## 边界
 
-- 只写游戏根目录和本程序自己的 `state/`
+- 只动游戏根目录下的文件；`state\` 之外不写任何地方
 - 不删「不是自己装的」文件：卸载只按安装记录来
 - 备份失败就不装（宁可不装，也不留一个撤不回去的状态）
-- 不碰你的压缩包：不移动、不删除
-- 不联网、不需要账号
+- 不做「删除 mod 压缩包」这种操作：源文件归你自己管
 
-## 许可
+## 一次装多个（排队）
 
-MIT
+压缩包列表支持多选（Ctrl 点选 / Shift 连选）。选一个 → 老流程；选多个 → 弹「排队安装」预检窗：
+
+- 每个包会写几个文件、要几个 `re_chunk_000.pak.patch_NNN` 编号
+- **编号是排队往后数的**：现有最高 016 的话，两个包预检里就显示 017 / 018，不是两个都 017
+- 哪些文件会被多个包先后写（后装的盖掉前面的），提前列出来
+- 编号上限 999：不够就直接不让开跑，不会装到一半才失败
+
+确认后**串行执行**：一个装完再装下一个，每个包是独立事务——某个包失败只影响它自己。
+日志里逐条报 `[i/N] 正在装 …`、`[装好]/[失败]`，最后一行汇总。
+
+命令行也能批量：
+
+```bash
+python modman.py --install-many "a.zip" "b.zip" "c.zip"
+```
+
+这条会先打印预检、再逐个装；预检没过就不动手。
+
+批量逻辑的自测在 `tests_batch.py`（临时游戏目录，不碰真实安装记录）：
+
+```bash
+python tests_batch.py
+```
+
+## 打包成 exe（任务栏 + 图标）
+
+`dist-exe\modman\modman.exe` 是 PyInstaller 的 **onedir** 产物（不是 onefile：
+onefile 每次启动要往 %TEMP% 解包，遇到限制写权限的环境会直接报
+`Could not create temporary directory`）。
+
+Release 里两种都发：
+
+| 资产 | 形态 | 什么时候用 |
+|---|---|---|
+| `modman.exe` | onefile 单文件 | 图省事，双击就跑；会先往 %TEMP% 解包再启动（首次慢 1~2 秒） |
+| `modman-1.1.0-win64.zip` | onedir（`modman.exe` + `_internal\`） | 机器上 %TEMP% 不让写、或者杀软对自解包敏感时用；解开即用 |
+
+两个都是同一个版本号，功能一样。
+
+两件容易踩的事：
+
+1. **家目录**：exe 运行时 `APP_DIR` 默认是 exe 所在目录，config.json 和 state 就跟着跑了。
+   想让它继续用源码目录那一份，就在 exe 旁边放个 `home.txt`，里面写真正的家目录
+   （读的时候按 `utf-8-sig`，PowerShell 5.1 写的 UTF-8 带 BOM，不 strip 会整个路径失效）。
+2. **任务栏不显示**：主窗用 `overrideredirect(True)` 自绘标题栏，Tk 会给它带
+   `WS_EX_TOOLWINDOW`，系统就不给任务栏按钮。`withdraw/deiconify` 抖不掉这个位，
+   要直接改扩展样式：去掉 `WS_EX_TOOLWINDOW`、加上 `WS_EX_APPWINDOW`，再
+   `SWP_FRAMECHANGED` 让系统重认一次（见 `ui.App._show_in_taskbar`）。
+
+**别用 rcedit 改 PyInstaller 的 exe**：它重写 PE 时会破坏 exe 尾部内嵌的 PKG 归档，
+启动直接报 `Could not load PyInstaller's embedded PKG archive`。
+版本信息要用 `--version-file version_info.txt` 在打包时写进去。
+
+图标：`modman-icon.png` / `modman.ico`（深底箱子 + 向下箭头），窗口图标用
+`iconbitmap` 设，任务栏回落到 exe 内嵌图标。

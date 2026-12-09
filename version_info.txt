@@ -1,0 +1,27 @@
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 1, 0, 0),
+    prodvers=(1, 1, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        '080404B0',
+        [StringStruct('CompanyName', 'T0086'),
+         StringStruct('FileDescription', 'modman（MHWS mod 安装 / 卸载 / 预设）'),
+         StringStruct('FileVersion', '1.1.0'),
+         StringStruct('InternalName', 'modman'),
+         StringStruct('LegalCopyright', '2026 T0086'),
+         StringStruct('OriginalFilename', 'modman.exe'),
+         StringStruct('ProductName', 'modman'),
+         StringStruct('ProductVersion', '1.1.0')])
+    ]),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)
