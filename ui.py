@@ -34,8 +34,9 @@ def human(n):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title('modman —— 装 mod、能撤回')
-        self.geometry('1080x700')
+        self.overrideredirect(True)          # 去掉系统标题栏，自己画（见 _build_header）
+        self.title('modman')
+        self.geometry('1080x700+120+90')
         self.minsize(940, 580)
         self.cfg = core.load_cfg()
         self.mods = []
@@ -46,8 +47,23 @@ class App(tk.Tk):
         self.c = DARK if (self.cfg.get('theme') or 'dark') == 'dark' else LIGHT
         self._theme()
         self._build()
+        self.after(120, self._dark_titlebar)
 
     # ---------- 主题 ----------
+    def _dark_titlebar(self):
+        """把 Windows 的标题栏切成深色（Win10 1809+ / Win11 都能用）。失败就算了，不影响用。"""
+        if not hasattr(self, 'winfo_id'):
+            return
+        try:
+            import ctypes
+            dark = ctypes.c_int(1 if (self.cfg.get('theme') or 'dark') == 'dark' else 0)
+            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+            for attr in (20, 19):        # 20 = DWMWA_USE_IMMERSIVE_DARK_MODE（新），19 = 老系统
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, attr, ctypes.byref(dark), ctypes.sizeof(dark))
+        except Exception:
+            pass
+
     def _theme(self):
         c = self.c
         self.configure(bg=c['bg'])
@@ -74,6 +90,11 @@ class App(tk.Tk):
         st.configure('TLabelframe', background=c['bg'], foreground=c['fg'],
                      bordercolor=c['border'])
         st.configure('TLabelframe.Label', background=c['bg'], foreground=c['sub'])
+        st.map('TCombobox',
+               foreground=[('readonly', c['fg'])],
+               fieldbackground=[('readonly', c['field'])],
+               selectbackground=[('readonly', c['field'])],
+               selectforeground=[('readonly', c['fg'])])
 
     def _listbox(self, parent):
         c = self.c
@@ -82,8 +103,65 @@ class App(tk.Tk):
                           activestyle='none', exportselection=False)
 
     # ---------- 布局 ----------
+    def _build_header(self):
+        """自绘标题条：品牌名 + 状态下拖动 + 最小化/最大化/关闭。"""
+        c = self.c
+        bar = tk.Frame(self, bg=c['panel'], height=38)
+        bar.pack(fill='x', side='top')
+        bar.pack_propagate(False)
+        tk.Frame(bar, bg=c['border'], height=1).pack(side='bottom', fill='x')
+
+        dot = tk.Label(bar, text='◆', bg=c['panel'], fg=c['sel'], font=('Segoe UI', 11))
+        dot.pack(side='left', padx=(14, 6))
+        tk.Label(bar, text='modman', bg=c['panel'], fg=c['fg'],
+                 font=('Segoe UI', 11, 'bold')).pack(side='left')
+        tk.Label(bar, text='装 mod、能撤回', bg=c['panel'], fg=c['sub'],
+                 font=('Segoe UI', 9)).pack(side='left', padx=10)
+
+        def close():
+            self.destroy()
+
+        def minz():
+            self.overrideredirect(False)
+            self.iconify()
+
+        def maxz():
+            if self.state() == 'zoomed':
+                self.state('normal')
+            else:
+                self.state('zoomed')
+
+        for txt, cmd, hover in (('✕', close, '#d64545'), ('□', maxz, None), ('—', minz, None)):
+            b = tk.Label(bar, text=txt, bg=c['panel'], fg=c['fg'],
+                         font=('Segoe UI', 11), width=4, cursor='hand2')
+            b.pack(side='right', fill='y')
+            b.bind('<Button-1>', lambda e, c_=cmd: c_())
+            b.bind('<Enter>', lambda e, w=b, h=hover: w.configure(
+                bg=(h or self.c['field']), fg=('#ffffff' if h else self.c['fg'])))
+            b.bind('<Leave>', lambda e, w=b: w.configure(bg=self.c['panel'], fg=self.c['fg']))
+
+        # 拖动
+        state = {'x': 0, 'y': 0}
+
+        def start(e):
+            state['x'], state['y'] = e.x_root - self.winfo_x(), e.y_root - self.winfo_y()
+
+        def move(e):
+            if self.state() == 'zoomed':
+                return
+            self.geometry(f'+{e.x_root - state["x"]}+{e.y_root - state["y"]}')
+
+        for w in (bar, dot):
+            w.bind('<Button-1>', start)
+            w.bind('<B1-Motion>', move)
+        bar.bind('<Double-1>', lambda e: maxz())
+        # 最小化后再点任务栏/托盘回来：iconify 后窗口不再无边框，这里兜一层
+        self.bind('<Map>', lambda e: None)
+
     def _build(self):
         c = self.c
+        self._build_header()
+        self._build_grip()
         top = ttk.Frame(self, padding=(14, 12, 14, 6))
         top.pack(fill='x')
 
@@ -153,6 +231,7 @@ class App(tk.Tk):
         btn2.grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
         ttk.Button(btn2, text='卸载选中', command=self.uninstall).pack(side='left')
         ttk.Button(btn2, text='全部撤回', command=self.uninstall_all).pack(side='left', padx=6)
+        ttk.Button(btn2, text='导出整合包', command=self.export_bundle_dialog).pack(side='left')
 
         low = ttk.LabelFrame(self, text='日志', padding=6)
         low.pack(fill='both', expand=False, padx=14, pady=(0, 8))
@@ -165,13 +244,37 @@ class App(tk.Tk):
                   padding=(14, 0, 14, 8)).pack(fill='x')
 
     def _make_folder_icon(self):
-        """16x16 的文件夹图标：亮色横条 + 主体，深浅主题都看得见。"""
+        """16x16 单色描边的文件夹（跟文字同色，不跳）。"""
         img = tk.PhotoImage(width=16, height=16)
-        col = '#e0a93b' if (self.cfg.get('theme') or 'dark') == 'dark' else '#c98a1b'
-        img.put(col, to=(1, 4, 7, 6))        # 上盖
-        img.put(col, to=(1, 6, 15, 15))      # 主体
-        img.put('#00000000', to=(2, 7, 14, 14)) if False else None
+        col = self.c['fg'] if (self.cfg.get('theme') or 'dark') == 'dark' else self.c['fg']
+        # 上盖：一条短线 + 竖钩
+        img.put(col, to=(2, 4, 6, 5))
+        img.put(col, to=(2, 4, 3, 6))
+        # 主体边框（只描边，不填色）
+        img.put(col, to=(1, 6, 15, 7))       # 上边
+        img.put(col, to=(1, 14, 15, 15))     # 下边
+        img.put(col, to=(1, 6, 2, 15))       # 左边
+        img.put(col, to=(14, 6, 15, 15))     # 右边
         return img
+
+    def _build_grip(self):
+        """右下角缩放把手（无边框窗口没有系统缩放边）。"""
+        g = tk.Frame(self, bg=self.c['panel'], cursor='sizing')
+        g.place(relx=1.0, rely=1.0, anchor='se', width=14, height=14)
+        tk.Label(g, text='◢', bg=self.c['panel'], fg=self.c['sub'],
+                 font=('Segoe UI', 8)).place(relx=1.0, rely=1.0, anchor='se')
+        st = {'x': 0, 'y': 0, 'w': 0, 'h': 0}
+
+        def press(e):
+            st.update(x=e.x_root, y=e.y_root, w=self.winfo_width(), h=self.winfo_height())
+
+        def drag(e):
+            w = max(940, st['w'] + e.x_root - st['x'])
+            h = max(580, st['h'] + e.y_root - st['y'])
+            self.geometry(f'{w}x{h}')
+
+        g.bind('<Button-1>', press)
+        g.bind('<B1-Motion>', drag)
 
     def _dir_row(self, parent, row, label, var):
         ttk.Label(parent, text=label, width=14).grid(row=row, column=0, sticky='w', pady=2)
@@ -226,11 +329,22 @@ class App(tk.Tk):
 
     # ---------- 预设 ----------
     def refresh_presets(self):
-        names = [p['name'] for p in core.load_presets()]
+        presets = core.load_presets()
+        names = [p['name'] for p in presets]
+        game = (self.v_game.get() or self.cfg.get('game') or '').strip()
+        cur = ''
+        if game:
+            ap = os.path.abspath(game).lower()
+            for p in presets:
+                if p.get('game') and os.path.abspath(p['game']).lower() == ap:
+                    cur = p['name']
+                    break
         self.cb_preset['values'] = names
-        if not names:
-            self.v_preset.set('')
-        elif self.v_preset.get() not in names:
+        if cur:
+            self.v_preset.set(cur)                     # 当前游戏就是预设 → 显示它的名字
+        elif game:
+            self.v_preset.set(f'（未存预设）{os.path.basename(game)}')   # 不是预设 → 显示游戏名
+        else:
             self.v_preset.set('')
 
     def apply_preset(self):
@@ -246,6 +360,8 @@ class App(tk.Tk):
                 cfg['game'] = p['game'] or ''
                 core.save_cfg(cfg)
                 self.log(f'切换到预设「{name}」')
+                self.refresh_presets()
+                self.v_preset.set(name)
                 self.refresh_all()
                 return
 
@@ -263,7 +379,8 @@ class App(tk.Tk):
                           'mods': self.v_mods.get().strip(), 'domain': dom}, core.load_cfg())
         self.refresh_presets()
         self.v_preset.set(name.strip())
-        self.log(f'预设已保存：{name.strip()}')
+        self.refresh_all()
+        self.log(f'预设已保存：{name.strip()}（含游戏目录、mod 目录、Nexus 域名）')
 
     def drop_preset(self):
         name = self.v_preset.get()
@@ -625,6 +742,95 @@ class App(tk.Tk):
 
         self.run_bg(job)
 
+    # ---------- 导出整合包 ----------
+    def _files_of_item(self, it):
+        """一项右栏条目对应游戏里的哪些文件。"""
+        game = self.v_game.get().strip()
+        if it.get('kind') == 'archive':
+            out = set()
+            for m in self.mods:
+                if os.path.splitext(m['name'])[0] == it['name']:
+                    out |= {r for r in (self.index.get(m['name']) or set())}
+                    ap = os.path.abspath(m['path']).lower()
+                    for _k, rec in self.inst.items():
+                        if os.path.abspath(rec.get('archive', '')).lower() == ap:
+                            out |= {f.lower() for f in rec.get('files', [])}
+            # 只保留游戏里真实存在的
+            return sorted(r for r in out
+                          if os.path.isfile(os.path.join(game, r.replace('/', os.sep))))
+        path = it.get('path') or ''
+        full = os.path.join(game, path.replace('/', os.sep))
+        if os.path.isdir(full):
+            return sorted(os.path.relpath(os.path.join(d, f), game).replace(os.sep, '/')
+                          for d, _dn, fns in os.walk(full) for f in fns)
+        return [path] if os.path.isfile(full) else []
+
+    def export_bundle_dialog(self):
+        game = self.v_game.get().strip()
+        if not os.path.isdir(game):
+            messagebox.showerror('游戏目录不对', f'这个目录不存在：{game}')
+            return
+        if not self.right_items:
+            messagebox.showinfo('没东西可导', '右栏还是空的，先刷新列表。')
+            return
+        win = tk.Toplevel(self)
+        win.title('导出整合包')
+        win.geometry('640x460')
+        win.transient(self)
+        ttk.Label(win, text='勾选要打进去的项（会保留游戏里的相对路径，导出的包能再装回来）：',
+                  padding=(12, 10, 12, 4), wraplength=600).pack(anchor='w')
+        lb = tk.Listbox(win, selectmode='extended', bg=self.c['listbg'], fg=self.c['fg'],
+                        selectbackground=self.c['sel'], selectforeground=self.c['sel_fg'],
+                        highlightthickness=0, borderwidth=0, exportselection=False)
+        lb.pack(fill='both', expand=True, padx=12)
+        for i, it in enumerate(self.right_items, 1):
+            mark = '可撤' if it.get('tracked') else '手动'
+            lb.insert('end', f'{i:>2d}. [{mark}] {it["name"]}')
+        lb.selection_set(0, 'end')
+
+        v_msg = tk.StringVar(value='')
+        ttk.Label(win, textvariable=v_msg, style='Sub.TLabel',
+                  padding=(12, 6, 12, 0), wraplength=600).pack(anchor='w')
+
+        def do_export():
+            sel = list(lb.curselection())
+            if not sel:
+                v_msg.set('一项都没选')
+                return
+            dest = filedialog.asksaveasfilename(
+                parent=win, title='保存整合包', defaultextension='.zip',
+                initialfile='modman-整合包.zip', filetypes=[('Zip', '*.zip')])
+            if not dest:
+                return
+            files, parts = [], []
+            for i in sel:
+                it = self.right_items[i]
+                got = self._files_of_item(it)
+                files += got
+                parts.append({'name': it['name'], 'files': len(got)})
+            files = sorted(set(files))
+            v_msg.set(f'正在打包 {len(files)} 个文件…')
+            win.update_idletasks()
+
+            def job():
+                try:
+                    ok, msg, n, _miss = core.export_bundle(dest, files, game, parts)
+                    self.log(('[导出] ' if ok else '[导出失败] ') + msg)
+                    self.set_status(msg)
+                except Exception as e:
+                    self.log(f'[导出出错] {type(e).__name__}: {e}')
+                    self.set_status('导出失败，看日志')
+                self.after(0, lambda: v_msg.set('完成，看日志'))
+
+            self.run_bg(job)
+
+        bar = ttk.Frame(win)
+        bar.pack(side='bottom', fill='x', padx=12, pady=10)
+        ttk.Button(bar, text='全选', command=lambda: lb.selection_set(0, 'end')).pack(side='left')
+        ttk.Button(bar, text='清空', command=lambda: lb.selection_clear(0, 'end')).pack(side='left', padx=6)
+        ttk.Button(bar, text='导出…', command=do_export).pack(side='right')
+        ttk.Button(bar, text='取消', command=win.destroy).pack(side='right', padx=8)
+
     # ---------- 设置 ----------
     def open_settings(self):
         win = tk.Toplevel(self)
@@ -695,7 +901,10 @@ class App(tk.Tk):
             cfg2['theme'] = v_theme.get()
             core.save_cfg(cfg2)
             self.c = DARK if cfg2['theme'] == 'dark' else LIGHT
+            self.cfg = cfg2
+            self._folder_img = self._make_folder_icon()
             self._theme()
+            self._dark_titlebar()
             self.log('设置已保存（key 已' + ('填' if cfg2['nexusKey'] else '清空') + '，'
                      + ('隐藏' if cfg2['hidePak'] else '显示') + ' pak 行，主题 '
                      + ('深色' if cfg2['theme'] == 'dark' else '浅色') + '）')

@@ -827,6 +827,35 @@ def diff_archive(archive, game_dir):
     return out
 
 
+def export_bundle(dest_zip, files, game_dir, parts=None):
+    """把游戏里的一批文件打成一个 zip（整合包），能再用 install() 装回去。
+
+    files 是相对游戏根的路径；另外写一个 modman-bundle.json 记来源（只给人看，安装不依赖它）。
+    """
+    import datetime
+    game_dir = os.path.abspath(game_dir)
+    written, missing = 0, []
+    manifest = {'made_by': 'modman', 'game': os.path.basename(game_dir),
+                'created': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                'parts': parts or [], 'files': []}
+    with zipfile.ZipFile(dest_zip, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for rel in files:
+            src = os.path.join(game_dir, rel.replace('/', os.sep))
+            if not os.path.isfile(src):
+                missing.append(rel)
+                continue
+            z.write(src, rel)
+            manifest['files'].append({'rel': rel, 'size': os.path.getsize(src)})
+            written += 1
+        z.writestr('modman-bundle.json', json.dumps(manifest, ensure_ascii=False, indent=2))
+    if not written:
+        return False, '一个文件都没打进去（目标不存在？）', 0, missing
+    msg = f'导出完成：{written} 个文件 → {os.path.basename(dest_zip)}'
+    if missing:
+        msg += f'（{len(missing)} 个文件没找到，已跳过）'
+    return True, msg, written, missing
+
+
 def list_mods(mods_dir):
     if not os.path.isdir(mods_dir):
         return []
