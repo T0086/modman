@@ -94,6 +94,23 @@ Windows 的文件名不区分大小写，所以它们指向同一个目标文件
 `stm` 旁边会写 `← BONK…rar + PERFECT Perfect Guard…rar`（两个包都往 natives/stm 里放东西）。
 手动装的 mod 也能这样对上——它不依赖安装记录。
 
+## 查 Nexus（可选，需要你自己的 API key）
+
+「检查更新」默认**只看本地**：拿你下载目录里的包和游戏里的文件比，判断装没装、一不一致。
+它不知道 Nexus 上有没有新版本。
+
+点了「查 Nexus」才会联网，做的是另一件事：按文件名里的 mod id 问 Nexus 最新版是多少。
+
+- 前提：免费 API key。`nexusmods.com → 头像 → Account settings → API` 生成，
+  存成程序目录下一行文本 `nexus.key`（或写进 `config.json` 的 `nexusKey` 字段）
+- 依据：Nexus 的下载文件名带 mod id（`<名字>-<id>-<版本>-<时间戳>`），本工具从名字里抠 id；
+  抠不出来就不猜（显示「认不出 id」）
+- 接口：`https://api.nexusmods.com/v1/games/<游戏域名>/mods/<id>.json`，认证头 `apikey`
+- 结果分四种：`有新版`（Nexus 版本比本地高）、`已最新`、`本地更新`（你手上的比 Nexus 还新，比如内测版）、
+  `查不了`（没 key / key 无效 / 被限流 / 认不出 id，都会把原因写出来）
+- 限流：Nexus 按小时和按天都有额度，超了会返回 429，工具会明说「被限流了」
+- 不做的事：不替你下载。Nexus 的下载链接对非会员要网页授权，这里只告诉你「有新版本了」并给出页面地址
+
 ## 用法
 
 ```bash

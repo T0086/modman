@@ -32,6 +32,7 @@ class App(tk.Tk):
         self.mods = []
         self.status = {}          # 文件名 → same/update/new/unknown
         self.index = {}           # 文件名 → 它会写的目标路径集合（右栏对应关系用）
+        self.nexus = {}           # 文件名 → {'status','remote'}（查过 Nexus 才有）
         self._build()
 
     # ---------- 布局 ----------
@@ -71,6 +72,7 @@ class App(tk.Tk):
         ttk.Button(btn, text='安装', command=self.install).pack(side='left', padx=8)
         ttk.Button(btn, text='更新', command=self.update_selected).pack(side='left')
         ttk.Button(btn, text='检查更新', command=self.check_updates).pack(side='left', padx=8)
+        ttk.Button(btn, text='查 Nexus', command=self.check_nexus).pack(side='left')
 
         right = ttk.LabelFrame(mid, text='已装（卸载 = 删我加的、还原我覆盖的）', padding=8)
         right.grid(row=0, column=1, sticky='nsew')
@@ -127,7 +129,11 @@ class App(tk.Tk):
                    'unknown': '看不清', None: '—'}.get(st, '—')
             v = m.get('version') or ''
             vtxt = f' v{v}' if v else ''
-            self.lb_mods.insert('end', f'[{tag}] {m["name"]}{vtxt}   ·  {human(m["size"])}')
+            nx = self.nexus.get(m['name'])
+            nxtxt = ''
+            if nx:
+                nxtxt = ' ⇧Nexus ' + nx['remote'] if nx['status'] == 'newer' else ''
+            self.lb_mods.insert('end', f'[{tag}] {m["name"]}{vtxt}{nxtxt}   ·  {human(m["size"])}')
         # 右栏：和左栏同一粒度——一行一个 mod 名，不写具体文件
         self.lb_done.delete(0, 'end')
         self.inst = core.load_installed()
@@ -247,6 +253,45 @@ class App(tk.Tk):
             up = sum(1 for v in self.status.values() if v == 'update')
             self.log(f'检查完：{up} 个可更新')
             self.set_status(f'{len(mods)} 个包，{up} 个可更新')
+            self.after(0, self.refresh_all)
+
+        self.run_bg(job)
+
+    def check_nexus(self):
+        """上 Nexus 查最新版本（需要 API key）。没有 key 就明说，不假装。"""
+        key = core.nexus_key()
+        if not key:
+            messagebox.showinfo(
+                '没有 API key',
+                '查 Nexus 需要你自己的 API key（免费）：\n\n'
+                'nexusmods.com → 头像 → Account settings → API → 生成 key\n\n'
+                '然后把它存成这个文件（一行）：\n'
+                f'{os.path.join(core.APP_DIR, "nexus.key")}\n\n'
+                '或者写进 config.json 的 nexusKey 字段。没有 key 时「检查更新」只看本地。')
+            return
+        mods = list(self.mods)
+
+        def job():
+            self.log('开始查 Nexus…')
+            newer = same = bad = 0
+            for m in mods:
+                try:
+                    r = core.nexus_latest(m['path'])
+                except Exception as e:
+                    self.log(f'  出错：{m["name"]}（{type(e).__name__}: {e}）')
+                    bad += 1
+                    continue
+                self.nexus[m['name']] = r
+                if r['status'] == 'newer':
+                    newer += 1
+                    self.log(f'  有新版：{m["name"]}　本地 {r["local"]} → Nexus {r["remote"]}　{r["url"]}')
+                elif r['status'] == 'same':
+                    same += 1
+                else:
+                    bad += 1
+                    self.log(f'  {m["name"]}：{r["error"] or r["status"]}')
+            self.log(f'查完：{newer} 个有新版、{same} 个已最新、{bad} 个查不了')
+            self.set_status(f'Nexus：{newer} 个有新版')
             self.after(0, self.refresh_all)
 
         self.run_bg(job)

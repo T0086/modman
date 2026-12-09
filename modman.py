@@ -420,6 +420,101 @@ def uninstall(mod_id, game_dir):
     return True, f'撤掉了「{rec.get("label")}」：删 {gone} 个、还原 {restored} 个'
 
 
+# ---------------- Nexus（可选）----------------
+NEXUS_BASE = 'https://api.nexusmods.com/v1'
+NEXUS_DOMAIN_DEFAULT = 'monsterhunterwilds'
+
+
+def nexus_key(cfg=None):
+    """API key 从哪来：config.json 的 nexusKey，或者程序目录下的 nexus.key 文件。"""
+    cfg = cfg or load_cfg()
+    k = (cfg.get('nexusKey') or '').strip()
+    if k:
+        return k
+    f = os.path.join(APP_DIR, 'nexus.key')
+    if os.path.isfile(f):
+        try:
+            return io.open(f, encoding='utf-8').read().strip()
+        except Exception:
+            return ''
+    return ''
+
+
+def nexus_domain(cfg=None):
+    cfg = cfg or load_cfg()
+    return (cfg.get('nexusGame') or NEXUS_DOMAIN_DEFAULT).strip()
+
+
+def mod_id_from_name(name):
+    """从 Nexus 的下载文件名里抠出 mod id。
+
+    MHWilds Overlay-81-1-14-1771972047.zip            → 81
+    AutoFixCamps-70-1-0-1740718177.zip                → 70
+    CatLib 65 1.14.0 2026-08-21T16-31Z DjZizUuxY.zip  → 65
+    认不出返回 None（不知道 id 就不瞎猜）。
+    """
+    base = os.path.splitext(name)[0]
+    parts = [x for x in re.split(r'[-_\s]+', base) if x]
+    for i, part in enumerate(parts):
+        if not re.fullmatch(r'\d{1,7}', part or ''):
+            continue
+        # 后面还得跟着「版本」或「时间戳」，不然可能是名字里的数字
+        nxt = parts[i + 1] if i + 1 < len(parts) else ''
+        if re.fullmatch(r'\d{1,4}', nxt or '') or re.fullmatch(r'\d+\.\d+.*', nxt or ''):
+            return int(part)
+        # REFramework-93-Nightly01240-1771999635 这种：后面跟着 10 位时间戳
+        if any(re.fullmatch(r'\d{10}', x or '') for x in parts[i + 1:]):
+            return int(part)
+    return None
+
+
+def _ver_tuple(v):
+    return tuple(int(x) for x in re.findall(r'\d+', str(v or ''))[:4])
+
+
+def nexus_latest(archive, timeout=20):
+    """问 Nexus 这个包的最新版本。返回 dict(status, local, remote, url, error)。
+
+    status: newer / same / older / noid / nokey / error
+    """
+    key = nexus_key()
+    name = os.path.basename(archive)
+    local = guess_version(name)
+    if not key:
+        return {'status': 'nokey', 'local': local, 'remote': '', 'url': '', 'error': '没有 API key'}
+    mid = mod_id_from_name(name)
+    if not mid:
+        return {'status': 'noid', 'local': local, 'remote': '', 'url': '',
+                'error': '文件名里认不出 Nexus mod id'}
+    import json as _json
+    import urllib.request
+    url = f'{NEXUS_BASE}/games/{nexus_domain()}/mods/{mid}.json'
+    req = urllib.request.Request(url, headers={'apikey': key, 'User-Agent': 'modman/1.0'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = _json.loads(r.read().decode('utf-8', 'replace'))
+    except urllib.error.HTTPError as e:
+        msg = {401: 'key 无效或没权限', 403: '没权限', 404: 'Nexus 上没有这个 mod',
+               429: '被限流了，过一会儿再查'}.get(e.code, f'HTTP {e.code}')
+        return {'status': 'error', 'local': local, 'remote': '', 'url': '', 'error': msg}
+    except Exception as e:
+        return {'status': 'error', 'local': local, 'remote': '', 'url': '',
+                'error': f'{type(e).__name__}: {e}'}
+    remote = str(data.get('version') or '')
+    page = f"https://www.nexusmods.com/{nexus_domain()}/mods/{mid}"
+    if not remote:
+        return {'status': 'error', 'local': local, 'remote': '', 'url': page,
+                'error': 'Nexus 没返回版本号'}
+    if _ver_tuple(remote) > _ver_tuple(local):
+        status = 'newer'
+    elif _ver_tuple(remote) == _ver_tuple(local):
+        status = 'same'
+    else:
+        status = 'older'
+    return {'status': status, 'local': local, 'remote': remote, 'url': page,
+            'error': '', 'mod_id': mid}
+
+
 def scan_game(game_dir):
     """扫游戏目录，看「实际装了什么」。不依赖本程序的安装记录——手动装的也要看得见。
 
@@ -482,6 +577,9 @@ def guess_version(name):
         return m.group(1)
     parts = [x for x in re.split(r'[\s_-]+', base) if x]
     nums = [x for x in parts if re.fullmatch(r'\d{1,4}', x)]
+    mid = mod_id_from_name(name)          # 开头的 mod id 不是版本
+    if mid is not None and nums and nums[0] == str(mid):
+        nums = nums[1:]
     if len(nums) >= 2:
         # Nexus 文件名开头那个大数是 mod id（比如 349），不是版本；丢掉再取
         if len(nums[0]) >= 3 and len(nums) >= 3:
@@ -636,6 +734,20 @@ if __name__ == '__main__':
     import sys
     if '--selftest' in sys.argv:
         sys.exit(0 if selftest() else 1)
+    if '--nexus' in sys.argv:
+        cfg = load_cfg()
+        rows = []
+        for m in list_mods(cfg.get('mods', '')):
+            r = nexus_latest(m['path'])
+            rows.append((m['name'], r))
+        for name, r in rows:
+            st = r['status']
+            line = {'newer': '有新版', 'same': '已最新', 'older': '本地更新',
+                    'noid': '认不出 id', 'nokey': '没 key', 'error': '出错'}.get(st, st)
+            extra = f"  Nexus {r['remote']}" if r.get('remote') else ''
+            err = f"  （{r['error']}）" if r.get('error') else ''
+            print(f'{line}  本地 {r["local"] or "?"}{extra}  {name}{err}')
+        sys.exit(0)
     if '--install' in sys.argv:
         i = sys.argv.index('--install')
         cfg = load_cfg()
