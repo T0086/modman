@@ -128,30 +128,46 @@ class App(tk.Tk):
             v = m.get('version') or ''
             vtxt = f' v{v}' if v else ''
             self.lb_mods.insert('end', f'[{tag}] {m["name"]}{vtxt}   ·  {human(m["size"])}')
-        # 右栏：扫游戏目录看到的实际已装（不只看本程序的记录）
+        # 右栏：和左栏同一粒度——一行一个 mod 名，不写具体文件
         self.lb_done.delete(0, 'end')
         self.inst = core.load_installed()
         game = self.v_game.get().strip()
         self.right_items = []
-        taken = set()
-        for k, rec in self.inst.items():
-            for f in rec.get('files', []):
-                taken.add(f.lower())
         if os.path.isdir(game):
-            for it in core.scan_game(game):
-                tracked = any(f == it['path'].lower() or f.startswith(it['path'].lower() + '/')
-                              for f in taken)
-                it['tracked'] = tracked
-                self.right_items.append(it)
-                mark = '可撤' if tracked else '手动'
-                src = self._sources(it['path'])
-                extra = f'　← {src}' if src else ''
-                self.lb_done.insert('end', f'[{mark}] {it["name"]}   ·  {it["detail"]}{extra}')
+            scanned = core.scan_game(game)
+            taken = set()
+            for _k, rec in self.inst.items():
+                for f in rec.get('files', []):
+                    taken.add(f.lower())
+            used = set()
+            for m in self.mods:
+                name = m['name']
+                rels = getattr(self, 'index', {}).get(name) or set()
+                hit = []
+                for i, it in enumerate(scanned):
+                    ip = it['path'].lower().replace('\\', '/')
+                    if any(r == ip or r.startswith(ip + '/') for r in rels):
+                        hit.append(i)
+                        used.add(i)
+                if hit:
+                    tracked = any(it['path'].lower() in taken or
+                                  any(t.startswith(it['path'].lower() + '/') for t in taken)
+                                  for it in (scanned[i] for i in hit))
+                    base = os.path.splitext(name)[0]
+                    self.right_items.append({'name': base, 'tracked': tracked, 'kind': 'archive'})
+                    self.lb_done.insert('end', f'[{"可撤" if tracked else "手动"}] {base}')
+            for i, it in enumerate(scanned):
+                if i in used:
+                    continue
+                tracked = any(t == it['path'].lower() or t.startswith(it['path'].lower() + '/')
+                              for t in taken)
+                self.right_items.append({'name': it['name'], 'tracked': tracked,
+                                         'kind': it['kind'], 'path': it['path']})
+                self.lb_done.insert('end', f'[{"可撤" if tracked else "手动"}] {it["name"]}')
             n_tracked = sum(1 for it in self.right_items if it['tracked'])
             self.set_status(f'{len(self.mods)} 个包 / 游戏里 {len(self.right_items)} 项'
-                            f'（可撤 {n_tracked}、手动装 {len(self.right_items) - n_tracked}）')
+                            f'（可撤 {n_tracked}、手动 {len(self.right_items) - n_tracked}）')
         else:
-            self.right_items = []
             self.set_status(f'{len(self.mods)} 个包 / 游戏目录还没填对')
 
     def _sources(self, path):
@@ -353,16 +369,14 @@ class App(tk.Tk):
                                 f'所以不知道该还原成什么。\n\n它多半是手动或别的管理器装的；'
                                 f'要撤得手动删，或者先用这个工具重装一次接管它。')
             return
-        # 找它属于哪条记录
         key = None
         for k, rec in self.inst.items():
-            for f in rec.get('files', []):
-                if f.lower() == item['path'].lower() or f.lower().startswith(item['path'].lower() + '/'):
-                    key = k
-                    break
-            if key:
+            if rec.get('label') == item['name'] or k == item['name'] \
+                    or os.path.splitext(os.path.basename(rec.get('archive', '')))[0] == item['name']:
+                key = k
                 break
         if not key:
+            messagebox.showinfo('找不到记录', f'没找到「{item["name"]}」对应的安装记录。')
             return
         rec = self.inst[key]
         if not messagebox.askyesno('确认卸载', f'撤掉「{rec.get("label", key)}」？\n会删掉它加的文件，并把覆盖过的还原回去。'):
