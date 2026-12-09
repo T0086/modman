@@ -20,11 +20,14 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import zipfile
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+# 跟着程序走：源码运行 = modman.py 所在目录；打包成 exe（PyInstaller 会给 sys.frozen）= exe 所在目录
+APP_DIR = (os.path.dirname(os.path.abspath(sys.executable))
+           if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__)))
 STATE = os.path.join(APP_DIR, 'state')
 CFG = os.path.join(APP_DIR, 'config.json')
 
@@ -472,6 +475,27 @@ def _ver_tuple(v):
     return tuple(int(x) for x in re.findall(r'\d+', str(v or ''))[:4])
 
 
+def nexus_validate(key=None, timeout=15):
+    """验 key 能不能用。返回 (ok, 说明)。"""
+    key = (key or nexus_key()).strip()
+    if not key:
+        return False, '没有填 key'
+    import json as _json
+    import urllib.request
+    req = urllib.request.Request(f'{NEXUS_BASE}/users/validate.json',
+                                 headers={'apikey': key, 'User-Agent': 'modman/1.0'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = _json.loads(r.read().decode('utf-8', 'replace'))
+        who = d.get('name') or '（没返回用户名）'
+        pre = '会员' if d.get('is_premium') else '普通账号'
+        return True, f'可用：{who}（{pre}）'
+    except urllib.error.HTTPError as e:
+        return False, {401: 'key 无效', 403: '没权限', 429: '被限流了'}.get(e.code, f'HTTP {e.code}')
+    except Exception as e:
+        return False, f'{type(e).__name__}: {e}'
+
+
 def nexus_latest(archive, timeout=20):
     """问 Nexus 这个包的最新版本。返回 dict(status, local, remote, url, error)。
 
@@ -544,6 +568,7 @@ def scan_game(game_dir):
             out.append({'kind': 'loose', 'name': sub, 'path': f'natives/{sub}',
                         'detail': f'{cnt} 个文件'})
     paks, pak_bytes = 0, 0
+    hide_pak = bool(load_cfg().get('hidePak'))
     for n in sorted(os.listdir(game_dir)):
         low = n.lower()
         full = os.path.join(game_dir, n)
@@ -555,7 +580,7 @@ def scan_game(game_dir):
         elif low.endswith('.pak') and 'patch' in low:
             paks += 1
             pak_bytes += os.path.getsize(full)
-    if paks:      # 几十个 pak 全列出来会淹掉右栏，聚成一行
+    if paks and not hide_pak:   # 几十个 pak 全列出来会淹掉右栏，聚成一行；设置里也能直接关掉
         out.append({'kind': 'pak', 'name': f'{paks} 个 pak 补丁',
                     'path': 're_chunk_000.pak.patch_*.pak',
                     'detail': f'合计 {pak_bytes/1024/1024/1024:.1f} GB'})

@@ -1,1 +1,7 @@
-﻿{ "mods": "", "game": "" }
+{
+    "hidePak":  false,
+    "nexusGame":  "monsterhunterwilds",
+    "game":  "",
+    "nexusKey":  "",
+    "mods":  ""
+}

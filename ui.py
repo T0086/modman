@@ -49,6 +49,7 @@ class App(tk.Tk):
         self.v_dry = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text='只干跑，不真写', variable=self.v_dry).pack(side='left', padx=12)
         ttk.Button(bar, text='刷新列表', command=self.refresh_all).pack(side='left')
+        ttk.Button(bar, text='设置', command=self.open_settings).pack(side='left', padx=8)
 
         mid = ttk.Frame(self, padding=(12, 0, 12, 6))
         mid.pack(fill='both', expand=True)
@@ -264,10 +265,12 @@ class App(tk.Tk):
             messagebox.showinfo(
                 '没有 API key',
                 '查 Nexus 需要你自己的 API key（免费）：\n\n'
-                'nexusmods.com → 头像 → Account settings → API → 生成 key\n\n'
-                '然后把它存成这个文件（一行）：\n'
-                f'{os.path.join(core.APP_DIR, "nexus.key")}\n\n'
-                '或者写进 config.json 的 nexusKey 字段。没有 key 时「检查更新」只看本地。')
+                '打开这个地址拿 key（免费）：\n'
+                'https://www.nexusmods.com/settings/api-keys\n\n'
+                '拿到后点主界面的「设置」，粘进去保存就行——不用自己找文件。\n\n'
+                '（也可以存成程序目录下的 nexus.key 文件，打包后就是 exe 旁边的那个目录：\n'
+                f'{core.APP_DIR}）\n\n'
+                '没有 key 时「检查更新」只看本地。')
             return
         mods = list(self.mods)
 
@@ -330,6 +333,69 @@ class App(tk.Tk):
                                    f'覆盖前会备份，更新后能撤回。'):
             return
         self.run_bg(self._do_install, m, game, False, variant)
+
+    def open_settings(self):
+        """设置：Nexus API key、游戏域名、要不要显示 pak 行。"""
+        win = tk.Toplevel(self)
+        win.title('设置')
+        win.geometry('640x330')
+        win.transient(self)
+        cfg = core.load_cfg()
+        ttk.Label(win, text='Nexus API key（查更新用，没填就只看本地）',
+                  padding=(14, 12, 14, 2)).pack(anchor='w')
+        v_key = tk.StringVar(value=cfg.get('nexusKey', ''))
+        row = ttk.Frame(win)
+        row.pack(fill='x', padx=14)
+        ent = ttk.Entry(row, textvariable=v_key, show='•')
+        ent.pack(side='left', fill='x', expand=True)
+        show = tk.BooleanVar(value=False)
+
+        def toggle():
+            ent.configure(show='' if show.get() else '•')
+
+        ttk.Checkbutton(row, text='显示', variable=show, command=toggle).pack(side='left', padx=6)
+        ttk.Label(win, text='获取地址：https://www.nexusmods.com/settings/api-keys',
+                  padding=(14, 4, 14, 0)).pack(anchor='w')
+        ttk.Label(win, text=f'（key 存在 {os.path.join(core.APP_DIR, "config.json")}）',
+                  foreground='#666', padding=(14, 0, 14, 8)).pack(anchor='w')
+
+        ttk.Label(win, text='游戏域名（Nexus 网址里那一段）', padding=(14, 6, 14, 2)).pack(anchor='w')
+        v_dom = tk.StringVar(value=cfg.get('nexusGame', core.NEXUS_DOMAIN_DEFAULT))
+        ttk.Entry(win, textvariable=v_dom).pack(fill='x', padx=14)
+
+        v_pak = tk.BooleanVar(value=bool(cfg.get('hidePak')))
+        ttk.Checkbutton(win, text='右栏不显示游戏本体的 pak 补丁（那 30 个不是 mod）',
+                        variable=v_pak).pack(anchor='w', padx=14, pady=(12, 0))
+
+        log = tk.Text(win, height=3, wrap='word', state='disabled')
+        log.pack(fill='x', padx=14, pady=(8, 0))
+
+        def say(msg):
+            log.configure(state='normal')
+            log.insert('end', msg + '\n')
+            log.see('end')
+            log.configure(state='disabled')
+
+        def verify():
+            ok, msg = core.nexus_validate(v_key.get().strip())
+            say(('✓ ' if ok else '✗ ') + msg)
+
+        def save():
+            cfg2 = core.load_cfg()
+            cfg2['nexusKey'] = v_key.get().strip()
+            cfg2['nexusGame'] = v_dom.get().strip() or core.NEXUS_DOMAIN_DEFAULT
+            cfg2['hidePak'] = bool(v_pak.get())
+            core.save_cfg(cfg2)
+            self.log('设置已保存（key 已' + ('填' if cfg2['nexusKey'] else '清空') + '，'
+                     + ('隐藏' if cfg2['hidePak'] else '显示') + ' pak 行）')
+            self.refresh_all()
+            win.destroy()
+
+        bar = ttk.Frame(win)
+        bar.pack(side='bottom', fill='x', padx=14, pady=10)
+        ttk.Button(bar, text='验证 key', command=verify).pack(side='left')
+        ttk.Button(bar, text='保存', command=save).pack(side='right')
+        ttk.Button(bar, text='取消', command=win.destroy).pack(side='right', padx=8)
 
     def _pick_variant(self, vs):
         """包里有好几套时，弹窗让人选。返回选中的名字；取消返回 None。"""
