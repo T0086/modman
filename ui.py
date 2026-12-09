@@ -120,7 +120,8 @@ class App(tk.Tk):
         mid.columnconfigure(1, weight=2)
         mid.rowconfigure(0, weight=1)
 
-        left = ttk.LabelFrame(mid, text='压缩包（.zip / .7z / .rar）', padding=8)
+        left = ttk.LabelFrame(mid, text='压缩包 0/0', padding=8)
+        self.lf_left = left
         left.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
         left.rowconfigure(0, weight=1)
         left.columnconfigure(0, weight=1)
@@ -138,7 +139,8 @@ class App(tk.Tk):
         ttk.Button(btn, text='检查更新', command=self.check_updates).pack(side='left', padx=6)
         ttk.Button(btn, text='查 Nexus', command=self.check_nexus).pack(side='left')
 
-        right = ttk.LabelFrame(mid, text='已装（卸载 = 删我加的、还原我覆盖的）', padding=8)
+        right = ttk.LabelFrame(mid, text='已装 0/0', padding=8)
+        self.lf_right = right
         right.grid(row=0, column=1, sticky='nsew')
         right.rowconfigure(0, weight=1)
         right.columnconfigure(0, weight=1)
@@ -293,14 +295,24 @@ class App(tk.Tk):
         game = self.v_game.get().strip()
         self.right_items = []
         if os.path.isdir(game):
-            scanned = core.scan_game(game)
+            keep = set()
+            for _k, rec in self.inst.items():
+                for f in rec.get('files', []):
+                    if f.lower().endswith('.pak'):
+                        keep.add(os.path.basename(f).lower())
+            scanned = core.scan_game(game, keep)
             taken = set()
             for _k, rec in self.inst.items():
                 for f in rec.get('files', []):
                     taken.add(f.lower())
             used = set()
             for m in self.mods:
-                rels = self.index.get(m['name']) or set()
+                rels = set(self.index.get(m['name']) or set())
+                # 安装记录里实际写过的文件也算它「提供」的（pak 编号会变，plan 对不上）
+                ap = os.path.abspath(m['path']).lower()
+                for _rk, _rec in self.inst.items():
+                    if os.path.abspath(_rec.get('archive', '')).lower() == ap:
+                        rels |= {f.lower() for f in _rec.get('files', [])}
                 hit = []
                 for i, it in enumerate(scanned):
                     ip = it['path'].lower().replace('\\', '/')
@@ -324,10 +336,18 @@ class App(tk.Tk):
                                          'kind': it['kind'], 'path': it['path']})
                 self.lb_done.insert('end', f'  · [{"可撤" if tracked else "手动"}] {it["name"]}')
             n_tracked = sum(1 for it in self.right_items if it['tracked'])
+            matched = sum(1 for it in self.right_items if it.get('kind') == 'archive')
+            self._set_counts(len(self.mods), matched)
             self.set_status(f'{len(self.mods)} 个包 / 游戏里 {len(self.right_items)} 项'
                             f'（可撤 {n_tracked}、手动 {len(self.right_items) - n_tracked}）')
         else:
+            self._set_counts(len(self.mods), 0)
             self.set_status(f'{len(self.mods)} 个包 / 游戏目录还没填对')
+
+    def _set_counts(self, total, installed):
+        """两边标题里的 x/X：左=列出的包/总包，右=已装/总包。"""
+        self.lf_left.configure(text=f'压缩包 {total}/{total}')
+        self.lf_right.configure(text=f'已装 {installed}/{total}（卸载 = 删我加的、还原我覆盖的）')
 
     def _sel_mod(self):
         s = self.lb_mods.curselection()
@@ -434,6 +454,7 @@ class App(tk.Tk):
             self.log(f'[出错] {type(e).__name__}: {e}')
             self.set_status('安装失败，看日志')
         finally:
+            self._touch_index(m, game)
             self.after(0, self.refresh_all)
 
     # ---------- 检查更新 / 变体 ----------
@@ -454,6 +475,16 @@ class App(tk.Tk):
                     except Exception:
                         self.index[m['name']] = set()
                     d = core.diff_archive(m['path'], game)
+                    if d['status'] != 'same':
+                        ap = os.path.abspath(m['path']).lower()
+                        for _rk, _rec in self.inst.items():
+                            if os.path.abspath(_rec.get('archive', '')).lower() != ap:
+                                continue
+                            fs = _rec.get('files', [])
+                            if fs and all(os.path.exists(os.path.join(game, f.replace('/', os.sep)))
+                                          for f in fs):
+                                d['status'] = 'same'      # 装着、文件也在 → 已最新
+                            break
                     self.status[m['name']] = d['status']
                     if d['status'] == 'update':
                         self.log(f'  可更新：{m["name"]}（差异 {len(d["changed"])}、缺 {len(d["missing"])}）')

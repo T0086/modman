@@ -684,7 +684,7 @@ def nexus_latest(archive, timeout=20):
             'error': '', 'mod_id': mid, 'basis': basis}
 
 
-def scan_game(game_dir):
+def scan_game(game_dir, keep_paks=()):
     """扫游戏目录，看「实际装了什么」。不依赖本程序的安装记录——手动装的也要看得见。
 
     分几类：
@@ -723,8 +723,12 @@ def scan_game(game_dir):
             out.append({'kind': 'loader', 'name': n, 'path': n,
                         'detail': f'{os.path.getsize(full)/1024/1024:.1f} MB'})
         elif low.endswith('.pak') and 'patch' in low:
-            paks += 1
-            pak_bytes += os.path.getsize(full)
+            if n.lower() in keep_paks:      # 自己装的 pak 型 mod：就算隐藏本体也要单独列出来
+                out.append({'kind': 'pak-mod', 'name': n, 'path': n,
+                            'detail': f'{os.path.getsize(full)/1024/1024:.1f} MB'})
+            else:
+                paks += 1
+                pak_bytes += os.path.getsize(full)
     if paks and not hide_pak:   # 几十个 pak 全列出来会淹掉右栏，聚成一行；设置里也能直接关掉
         out.append({'kind': 'pak', 'name': f'{paks} 个 pak 补丁',
                     'path': 're_chunk_000.pak.patch_*.pak',
@@ -825,7 +829,15 @@ def list_mods(mods_dir):
 
 
 def selftest():
-    """自测：造一个假游戏根 + 两个假包，跑 装 → 查 → 更新 → 撤 全流程。"""
+    """自测：造一个假游戏根 + 两个假包，跑 装 → 查 → 更新 → 撤 全流程。
+
+    注意：自测全程用临时 STATE 目录，**不碰真的 installed.json / backups**。
+    （2026-12-09 踩过：自测收尾把真实安装记录清空了。）
+    """
+    global STATE
+    real_state = STATE
+    tmp_state = tempfile.mkdtemp(prefix='modman-selftest-state-')
+    STATE = tmp_state
     checks = []
 
     def ok(name, cond, info=''):
@@ -887,10 +899,8 @@ def selftest():
         uninstall('ModB', game)
     finally:
         shutil.rmtree(root, ignore_errors=True)
-        shutil.rmtree(os.path.join(STATE, 'backups'), ignore_errors=True)
-        # 自测不留记录
-        if os.path.exists(_state_path()):
-            save_installed({})
+        STATE = real_state
+        shutil.rmtree(tmp_state, ignore_errors=True)
 
     bad = 0
     for name, good, info in checks:
