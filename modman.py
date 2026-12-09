@@ -423,6 +423,122 @@ def uninstall(mod_id, game_dir):
     return True, f'撤掉了「{rec.get("label")}」：删 {gone} 个、还原 {restored} 个'
 
 
+# ---------------- 猜游戏 / 预设 ----------------
+# 判据是「游戏根里能看到的标志物」，不联网、不靠猜名字
+DOMAIN_SIGNS = [
+    # (Nexus 域名, 说明, 判定函数)
+    ('monsterhunterwilds', 'Monster Hunter Wilds',
+     lambda d: os.path.isdir(os.path.join(d, 'reframework')) and
+               (os.path.isfile(os.path.join(d, 're_chunk_000.pak')) or
+                os.path.isfile(os.path.join(d, 'MonsterHunterWilds.exe')))),
+    ('skyrimspecialedition', 'Skyrim Special Edition',
+     lambda d: os.path.isfile(os.path.join(d, 'Data', 'Skyrim.esm'))),
+    ('fallout4', 'Fallout 4',
+     lambda d: os.path.isfile(os.path.join(d, 'Data', 'Fallout4.esm'))),
+    ('stardewvalley', 'Stardew Valley',
+     lambda d: os.path.isfile(os.path.join(d, 'Stardew Valley.exe'))),
+    ('cyberpunk2077', 'Cyberpunk 2077',
+     lambda d: os.path.isdir(os.path.join(d, 'archive', 'pc'))
+               and os.path.isfile(os.path.join(d, 'bin', 'x64', 'Cyberpunk2077.exe'))),
+    ('thewitcher3', 'The Witcher 3',
+     lambda d: os.path.isfile(os.path.join(d, 'bin', 'x64', 'witcher3.exe'))),
+    ('eldenring', 'Elden Ring',
+     lambda d: os.path.isfile(os.path.join(d, 'eldenring.exe'))),
+    ('monsterhunterrise', 'Monster Hunter Rise',
+     lambda d: os.path.isfile(os.path.join(d, 'MonsterHunterRise.exe'))),
+    ('baldursgate3', 'Baldur\'s Gate 3',
+     lambda d: os.path.isfile(os.path.join(d, 'bin', 'bg3.exe')) or
+               os.path.isfile(os.path.join(d, 'bg3.exe'))),
+    ('residentevil4', 'Resident Evil 4',
+     lambda d: os.path.isfile(os.path.join(d, 're_chunk_000.pak'))),
+]
+
+# Steam 的 appid → Nexus 域名（只放我确定的那几个）
+STEAM_APP_DOMAIN = {
+    '2246340': 'monsterhunterwilds',
+    '489830': 'skyrimspecialedition',
+    '377160': 'fallout4',
+    '413150': 'stardewvalley',
+    '1091500': 'cyberpunk2077',
+    '292030': 'thewitcher3',
+    '1245620': 'eldenring',
+    '1446780': 'monsterhunterrise',
+    '1086940': 'baldursgate3',
+    '2050650': 'residentevil4',
+}
+
+
+def _steam_appid(game_dir):
+    """顺着路径往上找 steamapps/*.acf，看哪个的 installdir 等于这一层目录名。"""
+    d = os.path.abspath(game_dir)
+    for _ in range(4):
+        parent = os.path.dirname(d)
+        sa = os.path.join(parent, 'steamapps')
+        if os.path.isdir(sa):
+            want = os.path.basename(d).lower()
+            for fn in os.listdir(sa):
+                if not fn.endswith('.acf'):
+                    continue
+                try:
+                    txt = io.open(os.path.join(sa, fn), encoding='utf-8', errors='replace').read()
+                except Exception:
+                    continue
+                if re.search(r'"installdir"\s+"' + re.escape(os.path.basename(d)) + r'"', txt, re.I):
+                    m = re.search(r'"(\d+)"\s+' + r'"', txt[:200])
+                    return fn.replace('appmanifest_', '').replace('.acf', '')
+        d = parent
+        if os.path.dirname(d) == d:
+            break
+    return ''
+
+
+def detect_domain(game_dir):
+    """从游戏根猜 Nexus 域名。返回 (domain, 依据)；猜不出返回 ('', 原因)。"""
+    if not os.path.isdir(game_dir):
+        return '', '游戏目录不存在'
+    for domain, label, fn in DOMAIN_SIGNS:
+        try:
+            if fn(game_dir):
+                return domain, label
+        except Exception:
+            continue
+    appid = _steam_appid(game_dir)
+    if appid and appid in STEAM_APP_DOMAIN:
+        return STEAM_APP_DOMAIN[appid], f'Steam appid {appid}'
+    return '', '这个游戏我认不出来'
+
+
+# ---------------- 预设 ----------------
+def load_presets(cfg=None):
+    cfg = cfg or load_cfg()
+    out = []
+    for p in cfg.get('presets') or []:
+        if isinstance(p, dict) and p.get('game'):
+            out.append({'name': p.get('name') or os.path.basename(p['game']),
+                        'game': p['game'], 'mods': p.get('mods', ''),
+                        'domain': p.get('domain', '')})
+    return out
+
+
+def save_preset(entry, cfg=None):
+    """加/更新一个预设（同名覆盖）。"""
+    cfg = cfg if cfg is not None else load_cfg()
+    presets = load_presets(cfg)
+    presets = [p for p in presets if p['name'] != entry['name']]
+    presets.append({'name': entry['name'], 'game': entry['game'],
+                    'mods': entry.get('mods', ''), 'domain': entry.get('domain', '')})
+    cfg['presets'] = presets
+    save_cfg(cfg)
+    return presets
+
+
+def drop_preset(name, cfg=None):
+    cfg = cfg if cfg is not None else load_cfg()
+    cfg['presets'] = [p for p in load_presets(cfg) if p['name'] != name]
+    save_cfg(cfg)
+    return cfg['presets']
+
+
 # ---------------- Nexus（可选）----------------
 NEXUS_BASE = 'https://api.nexusmods.com/v1'
 NEXUS_DOMAIN_DEFAULT = 'monsterhunterwilds'
@@ -529,9 +645,13 @@ def nexus_latest(archive, timeout=20):
     if not remote:
         return {'status': 'error', 'local': local, 'remote': '', 'url': page,
                 'error': 'Nexus 没返回版本号'}
-    if _ver_tuple(remote) > _ver_tuple(local):
+    lt, rt = _ver_tuple(local), _ver_tuple(remote)
+    if not lt or not rt:
+        # 比如 REFramework 的 "Nightly01240"：不是版本号，不能拿来比，别瞎报有新版
+        status = 'unknown'
+    elif rt > lt:
         status = 'newer'
-    elif _ver_tuple(remote) == _ver_tuple(local):
+    elif rt == lt:
         status = 'same'
     else:
         status = 'older'
@@ -768,7 +888,8 @@ if __name__ == '__main__':
         for name, r in rows:
             st = r['status']
             line = {'newer': '有新版', 'same': '已最新', 'older': '本地更新',
-                    'noid': '认不出 id', 'nokey': '没 key', 'error': '出错'}.get(st, st)
+                    'unknown': '无法比版本', 'noid': '认不出 id', 'nokey': '没 key',
+                    'error': '出错'}.get(st, st)
             extra = f"  Nexus {r['remote']}" if r.get('remote') else ''
             err = f"  （{r['error']}）" if r.get('error') else ''
             print(f'{line}  本地 {r["local"] or "?"}{extra}  {name}{err}')
