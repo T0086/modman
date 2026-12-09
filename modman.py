@@ -364,6 +364,7 @@ def install(archive, game_dir, label='', variant=None):
                                '也没有 .pak / modinfo.ini），为了不把游戏目录搞乱，没有装。')
         targets, _skipped = _targets_for(files, game_dir, variant)
         bakdir = os.path.join(STATE, 'backups', mod_id)
+        bad = []
         rec = {'id': mod_id, 'label': label or mod_id, 'archive': os.path.abspath(archive),
                'variant': variant or '',
                'installed_at': time.strftime('%Y-%m-%d %H:%M:%S'), 'files': [], 'backups': []}
@@ -379,11 +380,21 @@ def install(archive, game_dir, label='', variant=None):
                 shutil.copy2(dst, b)
                 rec['backups'].append(target)
             shutil.copy2(t['src'], dst)
+            try:
+                os.utime(dst, None)     # 修改时间设成现在，别把包里的原始日期带过来
+            except OSError:
+                pass
+            if os.path.getsize(dst) != t['size']:
+                bad.append(target)      # 写后校验：大小对不上就记下来
             rec['files'].append(target)
         installed[mod_id] = rec
         save_installed(installed)
         tail = f'（分支「{variant}」）' if variant else ''
-        return True, f'装好了{tail}「{rec["label"]}」：{len(rec["files"])} 个文件（备份 {len(rec["backups"])} 个）', rec
+        msg = f'装好了{tail}「{rec["label"]}」：{len(rec["files"])} 个文件（备份 {len(rec["backups"])} 个）'
+        if bad:
+            msg += f'，但 {len(bad)} 个文件写后校验没对上：{bad[:3]}'
+            return False, msg, rec
+        return True, msg, rec
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
