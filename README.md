@@ -193,7 +193,7 @@ Release 里两种都发：
 | 资产 | 形态 | 什么时候用 |
 |---|---|---|
 | `modman.exe` | onefile 单文件 | 图省事，双击就跑；会先往 %TEMP% 解包再启动（首次慢 1~2 秒） |
-| `modman-1.1.0-win64.zip` | onedir（`modman.exe` + `_internal\`） | 机器上 %TEMP% 不让写、或者杀软对自解包敏感时用；解开即用 |
+| `modman-1.2.0-win64.zip` | onedir（`modman.exe` + `_internal\`） | 机器上 %TEMP% 不让写、或者杀软对自解包敏感时用；解开即用 |
 
 两个都是同一个版本号，功能一样。
 
