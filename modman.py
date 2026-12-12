@@ -48,7 +48,7 @@ STATE = os.path.join(APP_DIR, 'state')
 CFG = os.path.join(APP_DIR, 'config.json')
 
 # 版本号（「更新 modman」用它跟 GitHub release 的 tag 比）
-__version__ = '1.3.0'
+__version__ = '1.3.1'
 GITHUB_REPO = 'T0086/modman'
 
 MOD_EXT = ('.zip', '.7z')
@@ -460,6 +460,36 @@ def install(archive, game_dir, label='', variant=None):
         return True, msg, rec
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def repack(game_dir, files, dest_zip):
+    """反向：把游戏目录里的一组相对路径打成 zip（目录会展开成内容）。
+
+    返回 (ok, 消息, 文件数)。不碰游戏目录，只写 dest_zip。
+    """
+    game_dir = os.path.abspath(game_dir)
+    items = []
+    for rel in files:
+        rel = (rel or '').replace('\\', '/')
+        if not rel:
+            continue
+        full = os.path.join(game_dir, rel.replace('/', os.sep))
+        if os.path.isdir(full):
+            for r, _d, fs in os.walk(full):
+                for f in fs:
+                    p = os.path.join(r, f)
+                    items.append((p, os.path.relpath(p, game_dir).replace('\\', '/')))
+        elif os.path.isfile(full):
+            items.append((full, rel))
+    if not items:
+        return False, '这些文件在游戏目录里已经不存在了', 0
+    d = os.path.dirname(dest_zip)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    with zipfile.ZipFile(dest_zip, 'w', zipfile.ZIP_DEFLATED) as z:
+        for p, arc in items:
+            z.write(p, arc)
+    return True, f'打包 {len(items)} 个文件 → {os.path.basename(dest_zip)}', len(items)
 
 
 def _archive_mod_id(archive, variant=None):

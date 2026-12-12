@@ -9,6 +9,7 @@
 默认深色。
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -384,6 +385,7 @@ class App(tk.Tk):
         ttk.Button(btn2, text='卸载选中', command=self.uninstall).pack(side='left')
         ttk.Button(btn2, text='全部撤回', command=self.uninstall_all).pack(side='left', padx=6)
         ttk.Button(btn2, text='导出整合包', command=self.export_bundle_dialog).pack(side='left', padx=6)
+        ttk.Button(btn2, text='打包回左边', command=self.repack_selected).pack(side='left')
         ttk.Button(btn2, text='打开文件夹', command=self.open_installed_dir).pack(side='left')
 
         low = ttk.LabelFrame(self, text='日志', padding=6)
@@ -646,6 +648,72 @@ class App(tk.Tk):
             self.log(f'已打开：{path}')
         except Exception as e:
             messagebox.showerror('打不开', f'{type(e).__name__}: {e}')
+
+    def repack_selected(self):
+        """反向：把右栏选中的（游戏里装着的）打回左栏的压缩包目录。"""
+        sel = self.lb_done.curselection()
+        if not sel:
+            messagebox.showinfo('选一个', '先在右边选要打包的（按住 Ctrl 可以选多个）')
+            return
+        game = self.v_game.get().strip()
+        out = self.v_mods.get().strip()
+        if not os.path.isdir(game):
+            messagebox.showerror('游戏目录不对', f'这个目录不存在：{game}')
+            return
+        if not os.path.isdir(out):
+            messagebox.showerror('压缩包目录不对', f'这个目录不存在：{out}')
+            return
+
+        jobs = []
+        for i in sel:
+            if i >= len(self.right_items):
+                continue
+            it = self.right_items[i]
+            name = it.get('name') or 'mod'
+            files = None
+            if it.get('kind') == 'archive':
+                # 有安装记录的：用记录里的文件，名字还原成原包名
+                for _k, rec in self.inst.items():
+                    arc = rec.get('archive') or ''
+                    if os.path.splitext(os.path.basename(arc))[0] == name:
+                        files = list(rec.get('files') or [])
+                        if os.path.basename(arc):
+                            name = os.path.basename(arc)
+                        break
+            if not files:
+                p = it.get('path')
+                files = [p] if p else []
+            if not files:
+                continue
+            if not name.lower().endswith('.zip'):
+                name = (re.sub(r'[^\w.-]+', '_', name)[:80] or 'mod') + '.zip'
+            dest = os.path.join(out, name)
+            if os.path.exists(dest):
+                dest = os.path.join(out, os.path.splitext(name)[0] + '-repack.zip')
+            jobs.append((files, dest))
+
+        if not jobs:
+            messagebox.showinfo('没东西可打', '选中的这几项在游戏目录里找不到文件。')
+            return
+        if not messagebox.askyesno(
+                '打包回左边',
+                f'把选中的 {len(jobs)} 项打成 zip 放进：\n{out}\n\n'
+                '（只读游戏目录，不动里面的文件；同名已存在会加 -repack）'):
+            return
+
+        def job():
+            ok = 0
+            for files, dest in jobs:
+                try:
+                    good, msg, _n = core.repack(game, files, dest)
+                    self.log(('[打包] ' if good else '[打包失败] ') + msg)
+                    ok += 1 if good else 0
+                except Exception as e:
+                    self.log(f'[打包出错] {os.path.basename(dest)}：{type(e).__name__}: {e}')
+            self.set_status(f'打包完：{ok}/{len(jobs)}')
+            self.after(0, self.refresh_all)
+
+        self.run_bg(job)
 
     def open_archive_dir(self):
         self.open_dir(self.v_mods.get().strip())
