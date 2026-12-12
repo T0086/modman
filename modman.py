@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import zipfile
+import urllib.request
 
 def _resolve_app_dir():
     """家目录：源码运行 = 本文件所在目录；打包成 exe = exe 所在目录，
@@ -45,6 +46,10 @@ def _resolve_app_dir():
 APP_DIR = _resolve_app_dir()
 STATE = os.path.join(APP_DIR, 'state')
 CFG = os.path.join(APP_DIR, 'config.json')
+
+# 版本号（「更新 modman」用它跟 GitHub release 的 tag 比）
+__version__ = '1.3.0'
+GITHUB_REPO = 'T0086/modman'
 
 MOD_EXT = ('.zip', '.7z')
 # 这些顶层目录/文件意味着「照原样铺到游戏根」
@@ -891,6 +896,32 @@ def scan_game(game_dir, keep_paks=()):
             cnt = sum(len(f) for _r, _d, f in os.walk(full)) if os.path.isdir(full) else 1
             out.append({'kind': 'loose', 'name': sub, 'path': f'natives/{sub}',
                         'detail': f'{cnt} 个文件'})
+    # ---- 通用 mods 目录（杀戮尖塔 2 这类：mods/<mod id>/<id>.dll + <id>.json）----
+    mods_dir = os.path.join(game_dir, 'mods')
+    if os.path.isdir(mods_dir):
+        for n in sorted(os.listdir(mods_dir)):
+            full = os.path.join(mods_dir, n)
+            if os.path.isdir(full):
+                files = []
+                for _r, _d, fs in os.walk(full):
+                    files += fs
+                if not any(f.lower().endswith(('.dll', '.json', '.pck')) for f in files):
+                    continue
+                out.append({'kind': 'mods-dir', 'name': n, 'path': f'mods/{n}',
+                            'detail': f'{len(files)} 个文件'})
+            elif n.lower().endswith(('.dll', '.pck')):
+                out.append({'kind': 'mods-dir', 'name': n, 'path': f'mods/{n}',
+                            'detail': f'{os.path.getsize(full)} B'})
+    # ---- BepInEx 插件（别的游戏常见）----
+    bep = os.path.join(game_dir, 'BepInEx', 'plugins')
+    if os.path.isdir(bep):
+        for n in sorted(os.listdir(bep)):
+            if n.startswith('.') or n.lower() == 'microsoft':
+                continue
+            full = os.path.join(bep, n)
+            cnt = sum(len(f) for _r, _d, f in os.walk(full)) if os.path.isdir(full) else 1
+            out.append({'kind': 'bepinex', 'name': n, 'path': f'BepInEx/plugins/{n}',
+                        'detail': f'{cnt} 个文件'})
     paks, pak_bytes = 0, 0
     hide_pak = bool(load_cfg().get('hidePak'))
     for n in sorted(os.listdir(game_dir)):
@@ -913,6 +944,50 @@ def scan_game(game_dir, keep_paks=()):
                     'path': 're_chunk_000.pak.patch_*.pak',
                     'detail': f'合计 {pak_bytes/1024/1024/1024:.1f} GB'})
     return out
+
+
+def version_tuple(v):
+    """把 'v1.2.0' / 'modman-1.2.0-win64' 拆成可比的数字元组。"""
+    nums = re.findall(r'\d+', str(v or ''))
+    return tuple(int(x) for x in nums[:4])
+
+
+def github_latest_release(repo=None, timeout=20):
+    """拉 GitHub 最新 release（失败会抛异常，调用方自己兜）。"""
+    repo = repo or GITHUB_REPO
+    url = f'https://api.github.com/repos/{repo}/releases/latest'
+    req = urllib.request.Request(url, headers={
+        'User-Agent': 'modman-updater',
+        'Accept': 'application/vnd.github+json',
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.load(r)
+    assets = [{'name': a.get('name') or '',
+               'url': a.get('browser_download_url') or '',
+               'size': a.get('size') or 0}
+              for a in data.get('assets', [])]
+    return {'tag': data.get('tag_name') or '',
+            'name': data.get('name') or '',
+            'notes': data.get('body') or '',
+            'url': data.get('html_url') or '',
+            'assets': assets}
+
+
+def download_file(url, dest, on_progress=None, timeout=180):
+    """下载到 dest，边下边回调 (已下字节, 总字节)。"""
+    req = urllib.request.Request(url, headers={'User-Agent': 'modman-updater'})
+    with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, 'wb') as f:
+        total = int(r.headers.get('Content-Length') or 0)
+        got = 0
+        while True:
+            chunk = r.read(262144)
+            if not chunk:
+                break
+            f.write(chunk)
+            got += len(chunk)
+            if on_progress:
+                on_progress(got, total)
+    return dest
 
 
 def guess_version(name):

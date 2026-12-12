@@ -9,7 +9,12 @@
 默认深色。
 """
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
+import zipfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -334,6 +339,7 @@ class App(tk.Tk):
                         variable=self.v_dry).pack(side='left', padx=14)
         ttk.Button(bar, text='刷新列表', command=self.refresh_all).pack(side='left')
         ttk.Button(bar, text='设置', command=self.open_settings).pack(side='left', padx=8)
+        ttk.Button(bar, text='更新 modman', command=self.check_self_update).pack(side='left', padx=4)
 
         mid = ttk.Frame(self, padding=(14, 0, 14, 6))
         mid.pack(fill='both', expand=True)
@@ -360,6 +366,7 @@ class App(tk.Tk):
         ttk.Button(btn, text='更新', command=self.update_selected).pack(side='left')
         ttk.Button(btn, text='检查更新', command=self.check_updates).pack(side='left', padx=6)
         ttk.Button(btn, text='查 Nexus', command=self.check_nexus).pack(side='left')
+        ttk.Button(btn, text='打开文件夹', command=self.open_archive_dir).pack(side='left', padx=6)
 
         right = ttk.LabelFrame(mid, text='已装 0/0', padding=8)
         self.lf_right = right
@@ -376,7 +383,8 @@ class App(tk.Tk):
         btn2.grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
         ttk.Button(btn2, text='卸载选中', command=self.uninstall).pack(side='left')
         ttk.Button(btn2, text='全部撤回', command=self.uninstall_all).pack(side='left', padx=6)
-        ttk.Button(btn2, text='导出整合包', command=self.export_bundle_dialog).pack(side='left')
+        ttk.Button(btn2, text='导出整合包', command=self.export_bundle_dialog).pack(side='left', padx=6)
+        ttk.Button(btn2, text='打开文件夹', command=self.open_installed_dir).pack(side='left')
 
         low = ttk.LabelFrame(self, text='日志', padding=6)
         low.pack(fill='both', expand=False, padx=14, pady=(0, 8))
@@ -428,7 +436,7 @@ class App(tk.Tk):
         g.bind('<B1-Motion>', drag)
 
     def _dir_row(self, parent, row, label, var):
-        ttk.Label(parent, text=label, width=14).grid(row=row, column=0, sticky='w', pady=2)
+        ttk.Label(parent, text=label, width=18).grid(row=row, column=0, sticky='w', pady=2)
         e = ttk.Entry(parent, textvariable=var)
         e.grid(row=row, column=1, sticky='ew', padx=8, pady=2)
         parent.columnconfigure(1, weight=1)
@@ -628,6 +636,147 @@ class App(tk.Tk):
             return []
         return [self.mods[i] for i in idx if i < len(self.mods)]
 
+    # ---------- 打开目录 / 自身更新 ----------
+    def open_dir(self, path):
+        if not path or not os.path.isdir(path):
+            messagebox.showinfo('目录还没填对', f'这个目录不存在：{path or "（空）"}')
+            return
+        try:
+            os.startfile(path)
+            self.log(f'已打开：{path}')
+        except Exception as e:
+            messagebox.showerror('打不开', f'{type(e).__name__}: {e}')
+
+    def open_archive_dir(self):
+        self.open_dir(self.v_mods.get().strip())
+
+    def open_installed_dir(self):
+        """右栏对应「已装在哪」：游戏目录下的 mods，没有就开游戏根目录。"""
+        game = self.v_game.get().strip()
+        sub = os.path.join(game, 'mods') if game else ''
+        self.open_dir(sub if sub and os.path.isdir(sub) else game)
+
+    def check_self_update(self):
+        self.log(f'检查 modman 更新（当前 v{core.__version__}）…')
+        self.set_status('正在查 GitHub release…')
+
+        def job():
+            try:
+                rel = core.github_latest_release()
+            except Exception as e:
+                self.log(f'[更新] 拉不到 release：{type(e).__name__}: {e}')
+                self.set_status('检查更新失败，看日志')
+                self.after(0, lambda: messagebox.showerror(
+                    '检查更新失败', f'连不上 GitHub：{type(e).__name__}: {e}'))
+                return
+            latest = rel.get('tag') or ''
+            newer = core.version_tuple(latest) > core.version_tuple(core.__version__)
+            assets = [a for a in rel.get('assets', [])
+                      if (a.get('name') or '').lower().endswith('.zip')]
+            self.log(f'[更新] 最新 {latest or "（没 tag）"}，本机 v{core.__version__}，'
+                     f'{len(assets)} 个 zip 资产')
+            self.set_status(f'最新 {latest}，本机 v{core.__version__}')
+            self.after(0, lambda: self._show_update_dialog(rel, latest, newer, assets))
+
+        self.run_bg(job)
+
+    def _show_update_dialog(self, rel, latest, newer, assets):
+        win = self._dlg('检查更新', '640x420')
+        ttk.Label(win, text=f'本机 v{core.__version__}　最新 {latest or "（未知）"}',
+                  padding=(14, 12, 14, 4)).pack(anchor='w')
+        if not newer:
+            ttk.Label(win, text='已经是最新的了。').pack(anchor='w', padx=14, pady=6)
+            ttk.Button(win, text='关闭', command=win.destroy).pack(side='bottom', pady=10)
+            return
+        ttk.Label(win, text='更新说明：').pack(anchor='w', padx=14)
+        txt = tk.Text(win, height=12, wrap='word', bg=self.c['listbg'], fg=self.c['fg'],
+                      borderwidth=0, highlightthickness=0)
+        txt.pack(fill='both', expand=True, padx=14, pady=6)
+        txt.insert('end', (rel.get('notes') or '（没有更新说明）').strip())
+        txt.configure(state='disabled')
+        if not assets:
+            ttk.Label(win, text='这个 release 没有 zip 资产，只能去网页手动下：\n'
+                                 + (rel.get('url') or '')).pack(anchor='w', padx=14)
+            ttk.Button(win, text='关闭', command=win.destroy).pack(side='bottom', pady=10)
+            return
+        asset = assets[0]
+        for a in assets:
+            if 'win64' in (a.get('name') or '').lower():
+                asset = a
+                break
+        size = asset.get('size') or 0
+        ttk.Label(win, text=f'要下载：{asset["name"]}（{size/1024/1024:.1f} MB）',
+                  style='Sub.TLabel').pack(anchor='w', padx=14)
+        v_msg = tk.StringVar(value='')
+        ttk.Label(win, textvariable=v_msg, style='Sub.TLabel').pack(anchor='w', padx=14)
+
+        def go():
+            go.btn.configure(state='disabled')
+            v_msg.set('下载中…')
+            dest = os.path.join(tempfile.gettempdir(), asset['name'])
+
+            def job():
+                try:
+                    core.download_file(
+                        asset['url'], dest,
+                        on_progress=lambda got, total: self.after(
+                            0, lambda: v_msg.set(
+                                f'下载中 {got/1024/1024:.1f}'
+                                + (f' / {total/1024/1024:.1f} MB' if total else ' MB'))))
+                except Exception as e:
+                    self.log(f'[更新] 下载失败：{type(e).__name__}: {e}')
+                    self.after(0, lambda: v_msg.set(f'下载失败：{e}'))
+                    self.after(0, lambda: go.btn.configure(state='normal'))
+                    return
+                self.log(f'[更新] 下载完成：{dest}')
+                self.after(0, lambda: self._apply_update(dest, latest, v_msg))
+
+            self.run_bg(job)
+
+        go.btn = ttk.Button(win, text='下载并替换', command=go)
+        go.btn.pack(side='bottom', pady=10)
+        ttk.Button(win, text='取消', command=win.destroy).pack(side='bottom')
+
+    def _apply_update(self, zip_path, tag, v_msg):
+        """解压到临时目录，写一个「等本程序退出后替换再启动」的批处理。"""
+        try:
+            stage = tempfile.mkdtemp(prefix='modman-up-')
+            with zipfile.ZipFile(zip_path) as z:
+                z.extractall(stage)
+            src = stage
+            for _ in range(3):
+                names = os.listdir(src)
+                if any(n.lower().endswith('.exe') for n in names):
+                    break
+                subs = [n for n in names if os.path.isdir(os.path.join(src, n))]
+                if len(subs) != 1:
+                    break
+                src = os.path.join(src, subs[0])
+
+            app_dir = (os.path.dirname(os.path.abspath(sys.executable))
+                       if getattr(sys, 'frozen', False)
+                       else os.path.dirname(os.path.abspath(__file__)))
+            exe = os.path.join(app_dir, 'modman.exe')
+            if not os.path.isfile(exe):
+                v_msg.set(f'解压好了：{src}　（不是 exe 版，自己拷过去）')
+                self.log(f'[更新] 已解压到 {src}，本机不是 exe 版，没自动替换')
+                self.open_dir(src)
+                return
+
+            bat = os.path.join(tempfile.gettempdir(), 'modman-selfupdate.bat')
+            with open(bat, 'w', encoding='gbk', errors='replace') as f:
+                f.write('@echo off\r\n')
+                f.write('timeout /t 2 /nobreak >nul\r\n')
+                f.write(f'robocopy "{src}" "{app_dir}" /E /NFL /NDL /NJH /NJS /NP >nul\r\n')
+                f.write(f'start "" "{exe}"\r\n')
+            self.log(f'[更新] 已解压 {tag} 到 {src}，准备替换并重启')
+            subprocess.Popen(['cmd', '/c', bat], creationflags=0x00000008, close_fds=True)
+            v_msg.set('正在退出并替换…')
+            self.after(300, self.destroy)
+        except Exception as e:
+            self.log(f'[更新] 替换失败：{type(e).__name__}: {e}')
+            v_msg.set(f'替换失败：{e}')
+
     # ---------- 预览 / 安装 ----------
     def preview(self):
         m = self._sel_mod()
@@ -819,6 +968,10 @@ class App(tk.Tk):
     # ---------- 检查更新 / 变体 ----------
     def check_updates(self):
         game = self.v_game.get().strip()
+        if not game:
+            # 首次启动还没填目录：静静待着，不要弹窗打断
+            self.set_status('先把两个目录填上')
+            return
         if not os.path.isdir(game):
             messagebox.showerror('游戏目录不对', f'这个目录不存在：{game}')
             return
