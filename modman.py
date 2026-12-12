@@ -236,8 +236,30 @@ def route_rel(rel):
     return None
 
 
+def sts2_package(rels):
+    """杀戮尖塔 2 风格的包：某个目录下同时有 <同名>.json（mod 清单）和 <同名>.dll。
+
+    返回 (包内前缀目录, mod id)；不是这种包就返回 None。
+    例：MultiplayerSaveSlots/MultiplayerSaveSlots.dll + .json → ('MultiplayerSaveSlots', 'MultiplayerSaveSlots')
+    """
+    files = {r.replace('\\', '/') for r in rels}
+    names = {}
+    for r in files:
+        folder, _, base = r.rpartition('/')
+        if base.lower().endswith('.json') and len(base) > 5:
+            names.setdefault(folder, []).append(base[:-5])
+    for folder, stems in names.items():
+        for stem in stems:
+            dll = (folder + '/' + stem + '.dll') if folder else (stem + '.dll')
+            if dll in files:
+                return folder, stem
+    return None
+
+
 def looks_like_mod(rels):
     """这堆相对路径像不像一个游戏 mod？"""
+    if sts2_package(rels):
+        return True
     for r in rels:
         low = r.lower().replace('\\', '/')
         if route_rel(low):
@@ -317,9 +339,23 @@ def _targets_for(files, game_dir, variant=None):
         if m and m.group(3):
             max_pak = max(max_pak, int(m.group(3)))
     out, skipped = [], []
+    sts2 = sts2_package([r for _f, r in files])
     for full, rel in files:
         r = rel.replace('\\', '/')
         if variant and variant != '（根目录）' and not r.startswith(variant + '/'):
+            continue
+        # 杀戮尖塔 2：整包搬进 mods\<mod id>\，保留包内子目录（可能有 pck / png）
+        if sts2:
+            prefix, mod_id = sts2
+            if prefix and not (r == prefix or r.startswith(prefix + '/')):
+                continue
+            sub = r[len(prefix) + 1:] if prefix else r
+            if sub:
+                rel_out = f'mods/{mod_id}/{sub}'
+                full_out = route_rel(r)          # 如果包内本来就带 mods/ 前缀，别叠两层
+                if full_out:
+                    rel_out = full_out if full_out.startswith('mods/') else rel_out
+                out.append({'src': full, 'rel': rel_out, 'size': os.path.getsize(full)})
             continue
         name = os.path.basename(r)
         if _skip(name):
@@ -567,6 +603,8 @@ def uninstall(mod_id, game_dir):
 # 判据是「游戏根里能看到的标志物」，不联网、不靠猜名字
 DOMAIN_SIGNS = [
     # (Nexus 域名, 说明, 判定函数)
+    ('slaythespire2', 'Slay the Spire 2',
+     lambda d: os.path.isfile(os.path.join(d, 'SlayTheSpire2.exe'))),
     ('monsterhunterwilds', 'Monster Hunter Wilds',
      lambda d: os.path.isdir(os.path.join(d, 'reframework')) and
                (os.path.isfile(os.path.join(d, 're_chunk_000.pak')) or
@@ -595,6 +633,7 @@ DOMAIN_SIGNS = [
 
 # Steam 的 appid → Nexus 域名（只放我确定的那几个）
 STEAM_APP_DOMAIN = {
+    '2868840': 'slaythespire2',
     '2246340': 'monsterhunterwilds',
     '489830': 'skyrimspecialedition',
     '377160': 'fallout4',

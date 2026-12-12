@@ -17,6 +17,20 @@
 | 干跑 | 只列「会写什么、覆盖还是新增」，一个字节都不写 |
 | 压缩格式 | `.zip`（内置）、`.7z`（py7zr）；`.rar` 没有解压器，会明说并让你转换 |
 
+## 杀戮尖塔 2 的包
+
+STS2 的 mod 不是 `reframework/` 那种结构，而是一个文件夹里放**同名 dll + 同名 json 清单**（例：`MultiplayerSaveSlots/MultiplayerSaveSlots.dll` 和 `.json`）。认出来后整包铺到 `mods\<mod id>\`：
+
+```
+包内：MyMod/MyMod.dll + MyMod.json + 随便什么子目录
+目标：<游戏根>\mods\MyMod\MyMod.dll + MyMod.json + 那些子目录
+```
+
+- 判定条件：同一个目录里同时有 `<名字>.json` 和 `<名字>.dll`
+- 不套用 RE 引擎那套剥层规则，也**不**按「忽略 .png/.txt」过滤——pck、贴图、配置都跟着走
+- 游戏根目录仍然指 exe 那一层，`mods\` 是 modman 自己拼的；指到 `mods` 里面会变 `mods\mods\…`
+- 认游戏也是自动的：`SlayTheSpire2.exe` 或 Steam appid `2868840` → 域名 `slaythespire2`
+
 ## 一道闸（重要）
 
 第一版规则是「任何 `.dll` 放游戏根、任何 `.pak` 都编号」。2026-12-09 拿他 Downloads 里 11 个包干跑，

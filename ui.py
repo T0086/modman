@@ -166,19 +166,35 @@ class App(tk.Tk):
             pass
 
     # ---------- 主题 ----------
-    def _dark_titlebar(self):
+    def _dark_titlebar(self, win=None):
         """把 Windows 的标题栏切成深色（Win10 1809+ / Win11 都能用）。失败就算了，不影响用。"""
-        if not hasattr(self, 'winfo_id'):
+        win = win or self
+        if not hasattr(win, 'winfo_id'):
             return
         try:
             import ctypes
             dark = ctypes.c_int(1 if (self.cfg.get('theme') or 'dark') == 'dark' else 0)
-            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+            hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
             for attr in (20, 19):        # 20 = DWMWA_USE_IMMERSIVE_DARK_MODE（新），19 = 老系统
                 ctypes.windll.dwmapi.DwmSetWindowAttribute(
                     hwnd, attr, ctypes.byref(dark), ctypes.sizeof(dark))
         except Exception:
             pass
+
+    def _dlg(self, title, geometry=None):
+        """新建一个已经套好主题的对话框。
+
+        以前每个对话框都是裸 tk.Toplevel，只有 ttk 控件跟着主题变色，
+        窗口底色还是系统的浅灰 → 深色模式下白底配深色控件，还会多出一块突兀的方块。
+        """
+        win = tk.Toplevel(self)
+        win.title(title)
+        if geometry:
+            win.geometry(geometry)
+        win.transient(self)
+        win.configure(bg=self.c['bg'])
+        self._dark_titlebar(win)
+        return win
 
     def _theme(self):
         c = self.c
@@ -199,8 +215,14 @@ class App(tk.Tk):
         st.configure('TEntry', fieldbackground=c['field'], foreground=c['fg'],
                      insertcolor=c['fg'], bordercolor=c['border'])
         st.configure('TCheckbutton', background=c['bg'], foreground=c['fg'])
-        st.map('TCheckbutton', background=[('active', c['bg'])])
+        st.map('TCheckbutton', background=[('active', c['bg'])],
+               indicatorcolor=[('selected', c['sel']), ('!selected', c['field'])],
+               indicatorbackground=[('selected', c['sel']), ('!selected', c['field'])])
         st.configure('TRadiobutton', background=c['bg'], foreground=c['fg'])
+        # 方框/圆点的颜色要单独 map，不然 clam 主题下选中了也看不出来（深的底上画深点）
+        st.map('TRadiobutton', background=[('active', c['bg'])],
+               indicatorcolor=[('selected', c['sel']), ('!selected', c['field'])],
+               indicatorbackground=[('selected', c['sel']), ('!selected', c['field'])])
         st.configure('TCombobox', fieldbackground=c['field'], background=c['panel'],
                      foreground=c['fg'], arrowcolor=c['fg'])
         st.configure('TLabelframe', background=c['bg'], foreground=c['fg'],
@@ -620,9 +642,7 @@ class App(tk.Tk):
         except Exception as e:
             messagebox.showerror('读不了这个包', f'{type(e).__name__}: {e}')
             return
-        win = tk.Toplevel(self)
-        win.title(f'预览：{m["name"]}')
-        win.geometry('760x480')
+        win = self._dlg(f'预览：{m["name"]}', '760x480')
         txt = tk.Text(win, wrap='none', bg=self.c['listbg'], fg=self.c['fg'],
                       borderwidth=0, highlightthickness=0)
         txt.pack(fill='both', expand=True)
@@ -637,10 +657,7 @@ class App(tk.Tk):
         txt.configure(state='disabled')
 
     def _pick_variant(self, vs):
-        win = tk.Toplevel(self)
-        win.title('这个包里有好几套')
-        win.geometry('520x300')
-        win.transient(self)
+        win = self._dlg('这个包里有好几套', '520x300')
         ttk.Label(win, text='选要装的那一套：', padding=(12, 10, 12, 4)).pack(anchor='w')
         var = tk.StringVar(value=vs[0]['name'])
         for v in vs:
@@ -697,10 +714,7 @@ class App(tk.Tk):
             messagebox.showerror('预检失败', f'{type(e).__name__}: {e}')
             return
 
-        win = tk.Toplevel(self)
-        win.title('排队安装')
-        win.configure(bg=self.c['bg'])
-        win.transient(self)
+        win = self._dlg('排队安装')
         win.grab_set()
         tk.Label(win, text=f'要装 {len(archives)} 个包，一个接一个（串行排队）',
                  bg=self.c['bg'], fg=self.c['fg']).pack(anchor='w', padx=12, pady=(12, 4))
@@ -1001,10 +1015,7 @@ class App(tk.Tk):
         if not self.right_items:
             messagebox.showinfo('没东西可导', '右栏还是空的，先刷新列表。')
             return
-        win = tk.Toplevel(self)
-        win.title('导出整合包')
-        win.geometry('640x460')
-        win.transient(self)
+        win = self._dlg('导出整合包', '640x460')
         ttk.Label(win, text='勾选要打进去的项（会保留游戏里的相对路径，导出的包能再装回来）：',
                   padding=(12, 10, 12, 4), wraplength=600).pack(anchor='w')
         lb = tk.Listbox(win, selectmode='extended', bg=self.c['listbg'], fg=self.c['fg'],
@@ -1061,11 +1072,23 @@ class App(tk.Tk):
 
     # ---------- 设置 ----------
     def open_settings(self):
-        win = tk.Toplevel(self)
-        win.title('设置')
-        win.geometry('660x380')
-        win.transient(self)
+        win = self._dlg('设置', '660x340')
         cfg = core.load_cfg()
+
+        ttk.Label(win, text='游戏根目录（exe 同级那个文件夹，不是 mods 里面）',
+                  padding=(14, 12, 14, 2)).pack(anchor='w')
+        v_game = tk.StringVar(value=cfg.get('game', ''))
+        grow = ttk.Frame(win)
+        grow.pack(fill='x', padx=14)
+        ttk.Entry(grow, textvariable=v_game).pack(side='left', fill='x', expand=True)
+
+        def pick_game():
+            d = filedialog.askdirectory(title='选游戏根目录（有 exe 的那层）',
+                                        initialdir=v_game.get() or None)
+            if d:
+                v_game.set(os.path.normpath(d))
+
+        ttk.Button(grow, text='浏览…', command=pick_game).pack(side='left', padx=8)
 
         ttk.Label(win, text='Nexus API key（查更新用，没填就只看本地）',
                   padding=(14, 12, 14, 2)).pack(anchor='w')
@@ -1090,7 +1113,7 @@ class App(tk.Tk):
         ttk.Entry(drow, textvariable=v_dom).pack(side='left', fill='x', expand=True)
 
         def detect():
-            dom, label = core.detect_domain(self.v_game.get().strip())
+            dom, label = core.detect_domain((v_game.get() or self.v_game.get()).strip())
             if dom:
                 v_dom.set(dom)
                 say(f'从游戏目录认出：{label} → {dom}')
@@ -1123,11 +1146,17 @@ class App(tk.Tk):
 
         def save():
             cfg2 = core.load_cfg()
+            game = os.path.normpath(v_game.get().strip()) if v_game.get().strip() else ''
+            if game and not os.path.isdir(game):
+                messagebox.showerror('游戏目录不对', f'这个目录不存在：{game}')
+                return
+            cfg2['game'] = game
             cfg2['nexusKey'] = v_key.get().strip()
             cfg2['nexusGame'] = v_dom.get().strip() or core.NEXUS_DOMAIN_DEFAULT
             cfg2['hidePak'] = bool(v_pak.get())
             cfg2['theme'] = v_theme.get()
             core.save_cfg(cfg2)
+            self.v_game.set(game)
             self.c = DARK if cfg2['theme'] == 'dark' else LIGHT
             self.cfg = cfg2
             self._folder_img = self._make_folder_icon()
