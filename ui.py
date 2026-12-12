@@ -130,7 +130,7 @@ class App(tk.Tk):
                 self.iconbitmap(default=ico)
         except Exception:
             pass
-        self.geometry('1080x700+120+90')
+        self.geometry('1160x720+120+90')
         self.minsize(940, 580)
         self.cfg = core.load_cfg()
         self.mods = []
@@ -215,7 +215,7 @@ class App(tk.Tk):
         st.configure('TLabel', background=c['bg'], foreground=c['fg'])
         st.configure('Sub.TLabel', background=c['bg'], foreground=c['sub'])
         st.configure('TButton', background=c['panel'], foreground=c['fg'],
-                     bordercolor=c['border'], padding=(10, 4))
+                     bordercolor=c['border'], padding=(7, 3))
         st.map('TButton', background=[('active', c['sel']), ('pressed', c['sel'])],
                foreground=[('active', c['sel_fg']), ('pressed', c['sel_fg'])])
         st.configure('TEntry', fieldbackground=c['field'], foreground=c['fg'],
@@ -362,12 +362,12 @@ class App(tk.Tk):
         self.lb_mods.bind('<Double-1>', lambda e: self.preview())
         btn = ttk.Frame(left)
         btn.grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
-        ttk.Button(btn, text='预览（只看不改）', command=self.preview).pack(side='left')
+        ttk.Button(btn, text='预览', command=self.preview).pack(side='left')
         ttk.Button(btn, text='安装', command=self.install).pack(side='left', padx=6)
         ttk.Button(btn, text='更新', command=self.update_selected).pack(side='left')
         ttk.Button(btn, text='检查更新', command=self.check_updates).pack(side='left', padx=6)
         ttk.Button(btn, text='查 Nexus', command=self.check_nexus).pack(side='left')
-        ttk.Button(btn, text='打开文件夹', command=self.open_archive_dir).pack(side='left', padx=6)
+        ttk.Button(btn, text='打开目录', command=self.open_archive_dir).pack(side='left', padx=6)
 
         right = ttk.LabelFrame(mid, text='已装 0/0', padding=8)
         self.lf_right = right
@@ -382,11 +382,11 @@ class App(tk.Tk):
         self.lb_done.configure(yscrollcommand=sb2.set)
         btn2 = ttk.Frame(right)
         btn2.grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
-        ttk.Button(btn2, text='卸载选中', command=self.uninstall).pack(side='left')
-        ttk.Button(btn2, text='全部撤回', command=self.uninstall_all).pack(side='left', padx=6)
+        ttk.Button(btn2, text='卸载', command=self.uninstall).pack(side='left')
+        ttk.Button(btn2, text='撤回全部', command=self.uninstall_all).pack(side='left', padx=6)
         ttk.Button(btn2, text='导出整合包', command=self.export_bundle_dialog).pack(side='left', padx=6)
         ttk.Button(btn2, text='打包回左边', command=self.repack_selected).pack(side='left')
-        ttk.Button(btn2, text='打开文件夹', command=self.open_installed_dir).pack(side='left')
+        ttk.Button(btn2, text='打开目录', command=self.open_installed_dir).pack(side='left')
 
         low = ttk.LabelFrame(self, text='日志', padding=6)
         low.pack(fill='both', expand=False, padx=14, pady=(0, 8))

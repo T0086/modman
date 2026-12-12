@@ -48,7 +48,7 @@ STATE = os.path.join(APP_DIR, 'state')
 CFG = os.path.join(APP_DIR, 'config.json')
 
 # 版本号（「更新 modman」用它跟 GitHub release 的 tag 比）
-__version__ = '1.3.1'
+__version__ = '1.3.2'
 GITHUB_REPO = 'T0086/modman'
 
 MOD_EXT = ('.zip', '.7z')
