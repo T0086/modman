@@ -1603,6 +1603,16 @@ class App(tk.Tk):
                     for _k, rec in self.inst.items():
                         if os.path.abspath(rec.get('archive', '')).lower() == ap:
                             out |= {f.lower() for f in rec.get('files', [])}
+            # 没有安装记录的（手动装的）在 index/inst 里都查不到，直接按目录扫实际文件，
+            # 否则导出的整合包会只剩一个空清单（files: []）
+            if not out:
+                full = os.path.join(game, (it.get('path') or '').replace('/', os.sep))
+                if os.path.isdir(full):
+                    out |= {os.path.relpath(os.path.join(d, f), game).replace(os.sep, '/')
+                            for d, _dn, fns in os.walk(full) for f in fns}
+                elif os.path.isfile(full):
+                    out.add(os.path.relpath(full, game).replace(os.sep, '/'))
+
             # 只保留游戏里真实存在的
             return sorted(r for r in out
                           if os.path.isfile(os.path.join(game, r.replace('/', os.sep))))
