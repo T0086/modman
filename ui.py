@@ -1238,8 +1238,13 @@ class App(tk.Tk):
         """多个包排队装：先预检（要几个 pak 号、谁跟谁撞），再串行执行。"""
         archives = [m['path'] for m in picked]
         by_name = {m['name']: m for m in picked}
+        # 一个包里可能带好几套（Perfect Guard / + / ++ 这种分支，或整合包里的多个 mod）。
+        # 整包直接铺会互相覆盖，多选时也要一包选一套——2026-12-13 报的「多选装不完美」就是这个。
+        variants = self._pick_batch_variants(picked)
+        if variants is None:
+            return
         try:
-            pre = core.batch_plan(archives, game)
+            pre = core.batch_plan(archives, game, variants)
         except Exception as e:
             messagebox.showerror('预检失败', f'{type(e).__name__}: {e}')
             return
@@ -1262,7 +1267,9 @@ class App(tk.Tk):
             if not it['ok']:
                 box.insert('end', f'X {it["name"]}\n    {it["reason"]}\n')
             else:
-                box.insert('end', f'OK {it["name"]}  （{it["paks"]} 个 pak 编号）\n')
+                vtxt = (f'　·　只装「{variants[it.get("archive") or ""]}」'
+                        if variants.get(it.get('archive') or '') else '')
+                box.insert('end', f'OK {it["name"]}  （{it["paks"]} 个 pak 编号）{vtxt}\n')
                 for rel in it['writes'][:6]:
                     box.insert('end', f'    -> {rel}\n')
                 if len(it['writes']) > 6:
@@ -1297,9 +1304,85 @@ class App(tk.Tk):
             self.set_status('预览完成，没写任何文件')
             return
         self._batch_stop = False
-        self.run_bg(self._do_install_many, [by_name[it['name']] for it in ok_items], game)
+        self.run_bg(self._do_install_many, [by_name[it['name']] for it in ok_items], game, variants)
 
-    def _do_install_many(self, mods, game):
+    def _pick_batch_variants(self, picked):
+        """多选安装前，把带分支的包摆出来，一包选一套。
+
+        返回 {包路径: 分支名}；取消返回 None。没有分支的包不出现在窗口里。
+        """
+        found = []
+        for m in picked:
+            self.set_status(f'检查分支：{m["name"]}')
+            self.update_idletasks()
+            try:
+                vs = core.variants(m['path'])
+            except Exception as e:
+                self.log(f'[分支] 读不了「{m["name"]}」：{type(e).__name__}: {e}')
+                continue
+            if vs:
+                found.append((m, vs))
+        self.set_status('')
+        if not found:
+            return {}
+        win = self._dlg('这批包里有多个版本', '660x' + str(min(560, 190 + 56 * len(found))))
+        win.grab_set()
+        out = {'ok': False, 'val': {}}
+        picks = []          # [(包路径, 分支列表, Combobox)]
+
+        def ok():
+            for path, vs, cb in picks:
+                text = cb.get()
+                name = next((v['name'] for v in vs if text.startswith(v['name'] + '（')), vs[0]['name'])
+                out['val'][path] = name
+            out['ok'] = True
+            win.destroy()
+
+        tk.Label(win, text=f'{len(found)} 个包带好几套，每包选一套再排队：',
+                 bg=self.c['bg'], fg=self.c['fg']).pack(anchor='w', padx=14, pady=(12, 6))
+        # 按钮条要先 pack：pack 先来先占位，滚动区如果先 expand 会把按钮挤没
+        bar = ttk.Frame(win)
+        bar.pack(side='bottom', fill='x', padx=14, pady=10)
+        ttk.Button(bar, text='继续排队', command=ok).pack(side='right')
+        ttk.Button(bar, text='取消', command=win.destroy).pack(side='right', padx=8)
+
+        wrap = tk.Frame(win, bg=self.c['bg'])
+        wrap.pack(fill='both', expand=True, padx=14)
+        canvas = tk.Canvas(wrap, bg=self.c['bg'], highlightthickness=0, bd=0)
+        body = tk.Frame(canvas, bg=self.c['bg'])
+        vsb = ttk.Scrollbar(wrap, orient='vertical', command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.pack(side='left', fill='both', expand=True)
+        win_id = canvas.create_window((0, 0), window=body, anchor='nw')
+
+        def _fit(_e=None):
+            canvas.itemconfigure(win_id, width=max(1, canvas.winfo_width()))
+            canvas.configure(scrollregion=canvas.bbox('all'))
+            need = body.winfo_reqheight() > canvas.winfo_height() + 1
+            if need and not vsb.winfo_ismapped():
+                vsb.pack(side='right', fill='y')
+            elif not need and vsb.winfo_ismapped():
+                vsb.pack_forget()
+
+        canvas.bind('<Configure>', _fit)
+        body.bind('<Configure>', _fit)
+
+        for m, vs in found:
+            row = tk.Frame(body, bg=self.c['bg'])
+            row.pack(fill='x', pady=3)
+            txt = m['name'] if len(m['name']) <= 52 else m['name'][:49] + '…'
+            tk.Label(row, text=txt, bg=self.c['bg'], fg=self.c['fg'],
+                     anchor='w', justify='left').pack(side='left', fill='x', expand=True)
+            texts = [f"{v['name']}（{v['count']} 个文件）" for v in vs]
+            cb = ttk.Combobox(row, values=texts, state='readonly', width=32)
+            cb.set(texts[0])
+            cb.pack(side='right', padx=(10, 2))
+            picks.append((m['path'], vs, cb))
+
+        self.wait_window(win)
+        return out['val'] if out['ok'] else None
+
+    def _do_install_many(self, mods, game, variants=None):
         archives = [m['path'] for m in mods]
         self.log(f'=== 排队安装 {len(archives)} 个包 ===')
 
@@ -1312,7 +1395,7 @@ class App(tk.Tk):
                 self.log(f'[出错] {name}：{res["msg"]}')
 
         try:
-            out = core.install_many(archives, game, on_step=step,
+            out = core.install_many(archives, game, variants=variants, on_step=step,
                                     should_stop=lambda: getattr(self, '_batch_stop', False))
             self.log(f'=== 排队结束：成功 {out["ok"]}，失败 {out["failed"]}'
                      + ('，中途停了' if out['stopped'] else '') + ' ===')
