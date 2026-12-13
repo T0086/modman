@@ -803,17 +803,49 @@ class App(tk.Tk):
             used = set()
             for m in self.mods:
                 rels = set(self.index.get(m['name']) or set())
+                if not rels:
+                    # self.index 只有点过「检查更新」才填；没填过右栏就永远是 0。
+                    # 这里补算一次并缓存，不然 MHWS 这类从没检查过的游戏右栏一直空。
+                    try:
+                        ws, _sk, _n = core.plan(m['path'], game, inner=m.get('inner'))
+                        rels = {w['rel'].lower() for w in ws}
+                    except Exception as e:
+                        self.log(f'[索引] plan 失败「{m["name"]}」：{type(e).__name__}: {e}')
+                        rels = set()
+                    if not rels:
+                        # plan 只懂 STS2 的 mods/<id>/ 包；MHWS 这类包它算出来是空的。
+                        # 退到原始文件名清单，右栏按名字对得上就算装了。
+                        try:
+                            rels = {n.lower().replace('\\', '/') for n in core.archive_names(m['path'])}
+                        except Exception as e:
+                            self.log(f'[索引] 列不出「{m["name"]}」：{type(e).__name__}: {e}')
+                            rels = set()
+                    self.index[m['name']] = rels
                 # 安装记录里实际写过的文件也算它「提供」的（pak 编号会变，plan 对不上）
                 ap = os.path.abspath(m['path']).lower()
                 for _rk, _rec in self.inst.items():
                     if os.path.abspath(_rec.get('archive', '')).lower() == ap:
                         rels |= {f.lower() for f in _rec.get('files', [])}
                 hit = []
+                # 包里写的路径和游戏里的实际路径不一定一样（MHWS 是 autorun/x.lua
+                # 对 reframework/autorun/x.lua），完整路径对不上时按文件名兜底
+                rel_names = {os.path.basename(r).lower() for r in rels if r}
                 for i, it in enumerate(scanned):
                     ip = it['path'].lower().replace('\\', '/')
                     if any(r == ip or r.startswith(ip + '/') for r in rels):
                         hit.append(i)
                         used.add(i)
+                        continue
+                    if it.get('kind') == 'script':
+                        if os.path.basename(ip) in rel_names:
+                            hit.append(i)
+                            used.add(i)
+                    elif rel_names:
+                        # 目录型条目（如 _CatLib）：游戏里目录下的文件命中就算
+                        sub = [s for s in scanned if s['path'].lower().replace('\\', '/').startswith(ip + '/')]
+                        if any(os.path.basename(x['path']).lower() in rel_names for x in sub):
+                            hit.append(i)
+                            used.add(i)
                 if hit:
                     tracked = any(it['path'].lower() in taken or
                                   any(t.startswith(it['path'].lower() + '/') for t in taken)
@@ -858,9 +890,14 @@ class App(tk.Tk):
             # 右栏以「游戏 mods 目录里真实存在的文件夹」为准重列一遍：
             # 源目录里有、但没装的 mod 不应该出现在这里
             try:
+                mods_root = os.path.join(game, 'mods')
+                # 这段是 STS2 专用：以「游戏 mods 目录里真实存在的文件夹」为准。
+                # MHWS 没有 mods 目录（mod 在 reframework/autorun、natives 里），
+                # 不判 existence 就会把上面 scan_game 扫出来的结果整段清空，右栏永远是 0。
+                if not os.path.isdir(mods_root):
+                    raise LookupError('no mods dir')
                 self.lb_done.delete(0, 'end')
                 self.right_items = []
-                mods_root = os.path.join(game, 'mods')
                 src_map = core.mod_sources(self.v_mods.get().strip())
                 dirs = sorted(d for d in os.listdir(mods_root)
                               if os.path.isdir(os.path.join(mods_root, d))) if os.path.isdir(mods_root) else []

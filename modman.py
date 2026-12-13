@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -48,10 +49,10 @@ STATE = os.path.join(APP_DIR, 'state')
 CFG = os.path.join(APP_DIR, 'config.json')
 
 # 版本号（「更新 modman」用它跟 GitHub release 的 tag 比）
-__version__ = '1.6.5'
+__version__ = '1.6.10'
 GITHUB_REPO = 'T0086/modman'
 
-MOD_EXT = ('.zip', '.7z')
+MOD_EXT = ('.zip', '.7z', '.rar')
 # 这些顶层目录/文件意味着「照原样铺到游戏根」
 PASSTHRU = ('reframework', 'natives', 'reframework_data', 'mods', '_storage_', 'd3d12')
 PAK_RE = re.compile(r'^re_chunk_000(\.[a-z_0-9]+)?\.pak(\.patch_(\d+))?\.pak$', re.I)
@@ -1390,6 +1391,78 @@ def list_workshop(game_dir):
     return out
 
 
+
+# WinRAR 的 UnRAR.exe 各机器装的位置不一样，按常见位置 + 注册表找一次
+_UNRAR_CACHE = []
+
+
+def _unrar_path():
+    """找到 UnRAR.exe 的完整路径，找不到返回 None。"""
+    if _UNRAR_CACHE:
+        return _UNRAR_CACHE[0]
+    cands = []
+    try:
+        import winreg
+        for root, key in ((winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WinRAR archiver'),
+                          (winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\WinRAR archiver')):
+            try:
+                with winreg.OpenKey(root, key) as k:
+                    loc, _ = winreg.QueryValueEx(k, 'InstallLocation')
+                    if loc:
+                        cands.append(loc)
+            except OSError:
+                pass
+    except Exception:
+        pass
+    cands += [r'C:\Program Files\WinRAR', r'C:\Program Files (x86)\WinRAR',
+              r'D:\Programs\WinRAR', r'D:\Program Files\WinRAR']
+    for d in cands:
+        exe = os.path.join(d, 'UnRAR.exe')
+        if os.path.isfile(exe):
+            _UNRAR_CACHE.append(exe)
+            return exe
+    _UNRAR_CACHE.append(None)
+    return None
+
+
+def _rar_list(path):
+    """用 UnRAR 列出 rar 里的文件名（只名字，不解压）。"""
+    exe = _unrar_path()
+    if not exe:
+        raise RuntimeError('没找到 UnRAR.exe（装 WinRAR 后才有）')
+    out = subprocess.run([exe, 'lb', path], capture_output=True, text=True,
+                         encoding='utf-8', errors='replace', timeout=120)
+    if out.returncode not in (0, 1):
+        raise RuntimeError(f'UnRAR 列文件失败（{out.returncode}）：{(out.stderr or "").strip()[:120]}')
+    names = [ln.strip().replace('\\', '/') for ln in (out.stdout or '').splitlines() if ln.strip()]
+    return names
+
+
+def archive_names(path):
+    """只列包里有哪些文件名（不关心 mods/ 结构，也不做 pak 编号计划）。
+
+    plan() 是给 STS2 那种 mods/<id>/... 的包写的，MHWS 这类包它算出来是空的；
+    右栏要对上「游戏里装了哪些文件」，只需要原始文件名清单。
+    """
+    low = path.lower()
+    if low.endswith('.rar'):
+        try:
+            return [n for n in _rar_list(path) if n and not n.endswith('/')]
+        except Exception:
+            return []
+    names = []
+    try:
+        with zipfile.ZipFile(path) as z:
+            for info in z.infolist():
+                name = info.filename.replace('\\', '/')
+                if not name or name.endswith('/'):
+                    continue
+                names.append(name)
+    except Exception:
+        return []
+    return names
+
+
 def mod_sources(mods_dir):
     """扫源目录，返回每个 mod 的所有来源。
 
@@ -1403,12 +1476,33 @@ def mod_sources(mods_dir):
         if not fn.lower().endswith(MOD_EXT):
             continue
         p = os.path.join(mods_dir, fn)
+        if fn.lower().endswith('.rar'):
+            # rar 走 UnRAR 列名字；整包算一条（MHWS 这类包内部不是 mods/<id>/ 结构）
+            try:
+                names = _rar_list(p)
+            except Exception:
+                continue
+            if not names:
+                continue
+            stem = fn.rsplit('.', 1)[0]
+            groups = {}
+            flat = len(names)
+            out.setdefault(stem.lower(), []).append({
+                'zip': fn, 'archive': p, 'id': stem,
+                'size': 0, 'files': flat, 'flat': True})
+            continue
         try:
             with zipfile.ZipFile(p) as z:
                 groups = {}
+                flat_size = 0
+                flat_files = 0
                 for info in z.infolist():
                     r = info.filename.replace('\\', '/')
                     if not r.startswith('mods/'):
+                        # 不是 STS2 那种 mods/<id>/ 结构（MHWS 是 reframework/ natives/ 等），
+                        # 整包当一条登记，否则这类包会被整包跳过、左栏一个都不显示
+                        flat_size += info.file_size
+                        flat_files += 1
                         continue
                     parts = r.split('/')
                     if len(parts) < 2 or not parts[1]:
@@ -1418,6 +1512,12 @@ def mod_sources(mods_dir):
                     g['files'] += 1
         except Exception:
             continue
+        if not groups and flat_files > 0:
+            # 整个包都没有 mods/ 前缀：用去掉扩展名的包名当 mod 名
+            stem = fn.rsplit('.', 1)[0]
+            out.setdefault(stem.lower(), []).append({
+                'zip': fn, 'archive': p, 'id': stem,
+                'size': flat_size, 'files': flat_files, 'flat': True})
         for mid, g in groups.items():
             key = mid.lower()          # Windows 不区分大小写：MapRoute 和 maproute 是同一个 mod
             out.setdefault(key, []).append({'zip': fn, 'archive': p, 'id': mid,
