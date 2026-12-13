@@ -1652,9 +1652,12 @@ class App(tk.Tk):
             if not sel:
                 v_msg.set('一项都没选')
                 return
+            # 默认文件名带上游戏名，几个游戏的整合包才分得清
+            game_name = os.path.basename(game.rstrip('\\/')) or '游戏'
+            game_name = re.sub(r'[\\/:*?"<>|]+', '_', game_name).strip() or '游戏'
             dest = filedialog.asksaveasfilename(
                 parent=win, title='保存整合包', defaultextension='.zip',
-                initialfile='modman-整合包.zip', filetypes=[('Zip', '*.zip')])
+                initialfile=f'modman-{game_name}-整合包.zip', filetypes=[('Zip', '*.zip')])
             if not dest:
                 return
             files, parts = [], []

@@ -15,12 +15,12 @@ VSVersionInfo(
         '080404B0',
         [StringStruct('CompanyName', 'T0086'),
          StringStruct('FileDescription', 'modman（游戏 mod 安装 / 卸载 / 预设）'),
-         StringStruct('FileVersion', '1.6.3'),
+         StringStruct('FileVersion', '1.6.4'),
          StringStruct('InternalName', 'modman'),
          StringStruct('LegalCopyright', '2026 T0086'),
          StringStruct('OriginalFilename', 'modman.exe'),
          StringStruct('ProductName', 'modman'),
-         StringStruct('ProductVersion', '1.6.3')])
+         StringStruct('ProductVersion', '1.6.4')])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]
