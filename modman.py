@@ -48,7 +48,7 @@ STATE = os.path.join(APP_DIR, 'state')
 CFG = os.path.join(APP_DIR, 'config.json')
 
 # 版本号（「更新 modman」用它跟 GitHub release 的 tag 比）
-__version__ = '1.3.2'
+__version__ = '1.6.1'
 GITHUB_REPO = 'T0086/modman'
 
 MOD_EXT = ('.zip', '.7z')
@@ -336,7 +336,7 @@ def variants(archive):
 PAK_MAX = 999          # re_chunk_000.pak.patch_NNN 的上限，超了就不该再装
 
 
-def _targets_for(files, game_dir, variant=None):
+def _targets_for(files, game_dir, variant=None, inner=None):
     """把 (full, rel) 列表算成目标清单。variant 给了就只取那个顶层目录下的。"""
     max_pak = 0
     for fn in os.listdir(game_dir):
@@ -349,17 +349,22 @@ def _targets_for(files, game_dir, variant=None):
         r = rel.replace('\\', '/')
         if variant and variant != '（根目录）' and not r.startswith(variant + '/'):
             continue
+        if inner and not r.startswith('mods/' + inner + '/'):
+            continue
         # 杀戮尖塔 2：整包搬进 mods\<mod id>\，保留包内子目录（可能有 pck / png）
         if sts2:
+            # 整合包：包内已经是 mods/<id>/...，直接按原路径写，别只认第一个 mod
+            direct = route_rel(r)
+            if direct and direct.startswith('mods/'):
+                out.append({'src': full, 'rel': direct, 'size': os.path.getsize(full)})
+                continue
+
             prefix, mod_id = sts2
             if prefix and not (r == prefix or r.startswith(prefix + '/')):
                 continue
             sub = r[len(prefix) + 1:] if prefix else r
             if sub:
                 rel_out = f'mods/{mod_id}/{sub}'
-                full_out = route_rel(r)          # 如果包内本来就带 mods/ 前缀，别叠两层
-                if full_out:
-                    rel_out = full_out if full_out.startswith('mods/') else rel_out
                 out.append({'src': full, 'rel': rel_out, 'size': os.path.getsize(full)})
             continue
         name = os.path.basename(r)
@@ -384,7 +389,7 @@ def _targets_for(files, game_dir, variant=None):
     return out, skipped
 
 
-def plan(archive, game_dir, variant=None):
+def plan(archive, game_dir, variant=None, inner=None):
     """算出这个包会写哪些文件、覆盖还是新增。不动游戏目录。"""
     tmp, files, kind = _prepare(archive)
     try:
@@ -392,7 +397,7 @@ def plan(archive, game_dir, variant=None):
         if not looks_like_mod(rels):
             return [], [], ('这个包不像 mod：没看到 reframework/ natives/ _storage_/ 这类目录，'
                             '也没有 .pak / modinfo.ini / dinput8.dll。可能是别的软件的安装包，先别装。')
-        targets, skipped = _targets_for(files, game_dir, variant)
+        targets, skipped = _targets_for(files, game_dir, variant, inner)
         writes = []
         for t in targets:
             dst = os.path.join(game_dir, t['rel'].replace('/', os.sep))
@@ -406,12 +411,13 @@ def plan(archive, game_dir, variant=None):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def install(archive, game_dir, label='', variant=None):
+def install(archive, game_dir, label='', variant=None, inner=None):
     """装。返回 (ok, 消息, 记录)。覆盖前先备份、再写 installed.json。"""
     game_dir = os.path.abspath(game_dir)
     if not os.path.isdir(game_dir):
         raise RuntimeError(f'游戏目录不存在：{game_dir}')
-    mod_id = re.sub(r'[^\w.-]+', '_', os.path.splitext(os.path.basename(archive))[0])[:60]
+    base_id = re.sub(r'[^\w.-]+', '_', os.path.splitext(os.path.basename(archive))[0])[:60]
+    mod_id = inner if inner else base_id
     if variant:
         mod_id = (mod_id + '__' + re.sub(r'[^\w.-]+', '_', variant))[:90]
     installed = load_installed()
@@ -425,39 +431,101 @@ def install(archive, game_dir, label='', variant=None):
         if not looks_like_mod(rels):
             raise RuntimeError('这个包不像 mod（没看到 reframework/ natives/ 这类目录，'
                                '也没有 .pak / modinfo.ini），为了不把游戏目录搞乱，没有装。')
-        targets, _skipped = _targets_for(files, game_dir, variant)
-        bakdir = os.path.join(STATE, 'backups', mod_id)
-        bad = []
-        rec = {'id': mod_id, 'label': label or mod_id, 'archive': os.path.abspath(archive),
-               'variant': variant or '',
-               'installed_at': time.strftime('%Y-%m-%d %H:%M:%S'), 'files': [], 'backups': []}
+        targets, _skipped = _targets_for(files, game_dir, variant, inner)
+
+        # 整合包里每个 mod 各自记一条：右边列表才会是一个一个的，而不是一整包
+        groups = {}
         for t in targets:
-            target = t['rel']
-            if target in rec['files']:
-                continue
-            dst = os.path.join(game_dir, target.replace('/', os.sep))
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            if os.path.exists(dst):
-                b = os.path.join(bakdir, target.replace('/', os.sep))
-                os.makedirs(os.path.dirname(b), exist_ok=True)
-                shutil.copy2(dst, b)
-                rec['backups'].append(target)
-            shutil.copy2(t['src'], dst)
-            try:
-                os.utime(dst, None)     # 修改时间设成现在，别把包里的原始日期带过来
-            except OSError:
-                pass
-            if os.path.getsize(dst) != t['size']:
-                bad.append(target)      # 写后校验：大小对不上就记下来
-            rec['files'].append(target)
-        installed[mod_id] = rec
+            m = re.match(r'^mods/([^/]+)/', t['rel'])
+            if m:
+                groups.setdefault(m.group(1), []).append(t)
+        if len(groups) >= 2:
+            plan = [(mid, ts) for mid, ts in groups.items()]
+            single = False
+        else:
+            plan = [(mod_id, targets)]
+            single = True
+
+        bad = []
+        last = None
+        for rec_id, ts in plan:
+            bakdir = os.path.join(STATE, 'backups', rec_id)
+            rec = {'id': rec_id, 'label': rec_id, 'archive': os.path.abspath(archive),
+                   'variant': variant or '',
+                   'installed_at': time.strftime('%Y-%m-%d %H:%M:%S'), 'files': [], 'backups': []}
+            for t in ts:
+                target = t['rel']
+                if target in rec['files']:
+                    continue
+                dst = os.path.join(game_dir, target.replace('/', os.sep))
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                if os.path.exists(dst):
+                    b = os.path.join(bakdir, target.replace('/', os.sep))
+                    os.makedirs(os.path.dirname(b), exist_ok=True)
+                    shutil.copy2(dst, b)
+                    rec['backups'].append(target)
+                shutil.copy2(t['src'], dst)
+                try:
+                    os.utime(dst, None)     # 修改时间设成现在，别把包里的原始日期带过来
+                except OSError:
+                    pass
+                if os.path.getsize(dst) != t['size']:
+                    bad.append(target)      # 写后校验：大小对不上就记下来
+                rec['files'].append(target)
+            installed[rec_id] = rec
+            last = rec
         save_installed(installed)
         tail = f'（分支「{variant}」）' if variant else ''
-        msg = f'装好了{tail}「{rec["label"]}」：{len(rec["files"])} 个文件（备份 {len(rec["backups"])} 个）'
+        total_files = sum(len(r['files']) for r in (installed[i] for i, _ in plan))
+        if single:
+            rec = last
+            msg = f'装好了{tail}「{rec["label"]}」：{len(rec["files"])} 个文件（备份 {len(rec["backups"])} 个）'
+        else:
+            msg = (f'整合包装好了{tail}：拆成 {len(plan)} 个 mod（' +
+                   '、'.join(i for i, _ in plan) + f'），共 {total_files} 个文件')
         if bad:
             msg += f'，但 {len(bad)} 个文件写后校验没对上：{bad[:3]}'
-            return False, msg, rec
-        return True, msg, rec
+            return False, msg, last
+        return True, msg, last
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+
+def split_bundle(archive, out_dir):
+    """把一个整合包拆成「一个 mod 一个 zip」，写到 out_dir。
+
+    兼容包内嵌 zip：先解压、再把内层 zip 递归展开（跟安装时同一套逻辑）。
+    返回 (ok, 消息, 产出列表)。
+    """
+    out_dir = os.path.abspath(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    tmp, files, _kind = _prepare(archive)
+    made = []
+    try:
+        groups = {}
+        for full, rel in files:
+            r = rel.replace('\\', '/')
+            m = re.match(r'^mods/([^/]+)/', r)
+            if m:
+                groups.setdefault(m.group(1), []).append((full, r[len('mods/' + m.group(1) + '/'):]))
+                continue
+            # 单 mod 裸包：按顶层目录分组（或根目录）
+            top = r.split('/', 1)[0] if '/' in r else ''
+            if _skip(os.path.basename(r)) or os.path.basename(r).lower() == 'modman-bundle.json':
+                continue
+            groups.setdefault(top or '_root', []).append((full, r if not top else r[len(top) + 1:]))
+
+        for name, items in groups.items():
+            if not items:
+                continue
+            safe = re.sub(r'[^\w.-]+', '_', name)[:60] or 'mod'
+            dst = os.path.join(out_dir, safe + '.zip')
+            with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as z:
+                for full, sub in items:
+                    z.write(full, os.path.join(safe, sub.replace('/', os.sep)))
+            made.append(dst)
+        return len(made) > 0, f'拆出 {len(made)} 个包：' + '、'.join(os.path.basename(x) for x in made), made
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1069,6 +1137,37 @@ def _diff_one(archive, game_dir, variant=None):
             'total': len(writes), 'note': note, 'variant': variant or ''}
 
 
+
+def diff_virtual(archive, game_dir, inner):
+    """整合包里「虚拟条目」的状态：按 inner 只看这个 mod 的文件。
+
+    返回跟 diff_archive 同形状的 dict（status: same / update / new / unknown）。
+    """
+    try:
+        writes, _sk, _note = plan(archive, game_dir, inner=inner)
+    except Exception as e:
+        return {'status': 'unknown', 'changed': [], 'missing': [], 'same': 0, 'total': 0,
+                'version': guess_version(os.path.basename(archive)), 'note': f'{type(e).__name__}: {e}',
+                'variant': '', 'variants': []}
+    changed, missing = [], []
+    for w in writes:
+        dst = os.path.join(game_dir, w['rel'].replace('/', os.sep))
+        if not os.path.isfile(dst):
+            missing.append(w['rel'])
+        elif os.path.getsize(dst) != w['size']:
+            changed.append(w['rel'])
+    total = len(writes)
+    if not changed and not missing and total:
+        status = 'same'
+    elif len(missing) == total:
+        status = 'new'
+    else:
+        status = 'update'
+    return {'status': status, 'changed': changed, 'missing': missing,
+            'same': total - len(changed) - len(missing), 'total': total,
+            'version': guess_version(os.path.basename(archive)), 'note': '',
+            'variant': '', 'variants': []}
+
 def diff_archive(archive, game_dir):
     """这个包相对游戏目录是什么状态。有分支时：任一分支持平就算「已最新」。"""
     ver = guess_version(os.path.basename(archive))
@@ -1129,15 +1228,234 @@ def export_bundle(dest_zip, files, game_dir, parts=None):
     return True, msg, written, missing
 
 
-def list_mods(mods_dir):
-    if not os.path.isdir(mods_dir):
+def _bundle_mod_names(path):
+    """zip 里如果有多个 mods/<id>/ 目录，返回这些 id；不是整合包就返回 []。
+
+    只读 zip 的目录表，不解压，很快。7z/rar 不认（没有现成的目录读取）。
+    """
+    if not path.lower().endswith('.zip'):
+        return []
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = set()
+            for n in z.namelist():
+                r = n.replace('\\', '/')
+                if r.startswith('mods/'):
+                    parts = r.split('/')
+                    if len(parts) >= 2 and parts[1]:
+                        names.add(parts[1])
+            return sorted(names) if len(names) >= 2 else []
+    except Exception:
+        return []
+
+
+
+_MIGRATED = [False]
+
+
+def migrate_installed_splits():
+    """老记录里「一整个整合包算一条」的，按 mods/<id>/ 拆成多条。
+
+    只改账本，不动游戏文件——所以已经装好的整合包也会立刻在右边显示成一个个 mod。
+    """
+    if _MIGRATED[0]:
+        return 0
+    _MIGRATED[0] = True
+    try:
+        installed = load_installed()
+    except Exception:
+        return 0
+    changed = 0
+    for rec_id, rec in list(installed.items()):
+        groups = {}
+        for f in rec.get('files', []):
+            m = re.match(r'^mods/([^/]+)/', f)
+            if m:
+                groups.setdefault(m.group(1), []).append(f)
+        if len(groups) < 2:
+            continue
+        for mid, files in groups.items():
+            new_rec = dict(rec)
+            new_rec['id'] = mid
+            new_rec['label'] = mid
+            new_rec['files'] = files
+            new_rec['backups'] = [b for b in rec.get('backups', []) if b in files]
+            installed[mid] = new_rec
+        del installed[rec_id]
+        changed += 1
+    if changed:
+        save_installed(installed)
+    return changed
+
+
+
+def _bundle_mod_sizes(path):
+    """整合包里每个 mod 自己的大小（它那几个文件解包后一共多大），不是整包大小。"""
+    out = {}
+    try:
+        with zipfile.ZipFile(path) as z:
+            for info in z.infolist():
+                r = info.filename.replace('\\', '/')
+                if not r.startswith('mods/'):
+                    continue
+                parts = r.split('/')
+                if len(parts) >= 2 and parts[1]:
+                    out[parts[1]] = out.get(parts[1], 0) + info.file_size
+    except Exception:
+        pass
+    return out
+
+
+def _workshop_mod_name(root):
+    """工坊 mod 的真名：读它带的 mod 清单 json 里的 name，读不到就用目录名。"""
+    try:
+        cands = []
+        for r, _ds, fs in os.walk(root):
+            if r[len(root):].count(os.sep) > 3:
+                continue
+            for f in fs:
+                if f.lower().endswith('.json') and f.lower() != 'modman-bundle.json':
+                    cands.append(os.path.join(r, f))
+        for p in cands[:40]:
+            try:
+                data = json.load(open(p, encoding='utf-8-sig'))
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                for key in ('name', 'Name', 'title', 'Title', 'displayName'):
+                    v = data.get(key)
+                    if isinstance(v, str) and v.strip():
+                        return v.strip()
+    except Exception:
+        pass
+    return os.path.basename(root)
+
+
+def workshop_dir(game_dir):
+    """从游戏目录推创意工坊目录：<steam>/workshop/content/<appid>。
+
+    先找游戏根目录的 steam_appid.txt；没有就返回 None。
+    """
+    try:
+        appid_path = os.path.join(game_dir, 'steam_appid.txt')
+        appid = None
+        if os.path.isfile(appid_path):
+            appid = open(appid_path, encoding='utf-8', errors='ignore').read().strip()
+        if not appid:
+            # 大多数游戏根目录没有 steam_appid.txt，从 appmanifest_*.acf 的 installdir 反查
+            steamapps_probe = os.path.dirname(os.path.dirname(os.path.abspath(game_dir)))
+            want = os.path.basename(os.path.abspath(game_dir)).lower()
+            try:
+                for fn in os.listdir(steamapps_probe):
+                    if not (fn.startswith('appmanifest_') and fn.endswith('.acf')):
+                        continue
+                    txt = open(os.path.join(steamapps_probe, fn), encoding='utf-8', errors='ignore').read()
+                    hit = re.search(r'"installdir"\s+"([^"]+)"', txt)
+                    if hit and hit.group(1).strip().lower() == want:
+                        appid = re.search(r'appmanifest_(\d+)\.acf', fn).group(1)
+                        break
+            except Exception:
+                appid = None
+        if not appid:
+            return None
+        # 游戏在 <steam>/steamapps/common/<game>，往上三级就是 Steam 根
+        steamapps = os.path.dirname(os.path.dirname(os.path.abspath(game_dir)))
+        if os.path.basename(steamapps).lower() != 'steamapps':
+            return None
+        p = os.path.join(steamapps, 'workshop', 'content', appid)
+        return p if os.path.isdir(p) else None
+    except Exception:
+        return None
+
+
+def list_workshop(game_dir):
+    """创意工坊里装了什么（一项一个 id 目录）。返回 [{'name','path','kind':'workshop'}]。"""
+    root = workshop_dir(game_dir)
+    if not root:
         return []
     out = []
+    for d in sorted(os.listdir(root)):
+        full = os.path.join(root, d)
+        if not os.path.isdir(full):
+            continue
+        size = 0
+        for r, _ds, fs in os.walk(full):
+            for f in fs:
+                try:
+                    size += os.path.getsize(os.path.join(r, f))
+                except OSError:
+                    pass
+        label = _workshop_mod_name(full)
+        out.append({'name': f'{label}（工坊 {d}）', 'path': full, 'kind': 'workshop', 'size': size})
+    return out
+
+
+def mod_sources(mods_dir):
+    """扫源目录，返回每个 mod 的所有来源。
+
+    返回 {mod_id: [{'zip': 包名, 'archive': 路径, 'size': 解包大小, 'files': 文件数}]}
+    用于两件事：左栏合并去重、右栏标「另一个包里有别的版本」。
+    """
+    out = {}
+    if not os.path.isdir(mods_dir):
+        return out
     for fn in sorted(os.listdir(mods_dir)):
-        if fn.lower().endswith(MOD_EXT + ('.rar',)):
-            p = os.path.join(mods_dir, fn)
-            out.append({'name': fn, 'path': p, 'size': os.path.getsize(p),
-                        'version': guess_version(fn)})
+        if not fn.lower().endswith(MOD_EXT):
+            continue
+        p = os.path.join(mods_dir, fn)
+        try:
+            with zipfile.ZipFile(p) as z:
+                groups = {}
+                for info in z.infolist():
+                    r = info.filename.replace('\\', '/')
+                    if not r.startswith('mods/'):
+                        continue
+                    parts = r.split('/')
+                    if len(parts) < 2 or not parts[1]:
+                        continue
+                    g = groups.setdefault(parts[1], {'size': 0, 'files': 0})
+                    g['size'] += info.file_size
+                    g['files'] += 1
+        except Exception:
+            continue
+        for mid, g in groups.items():
+            key = mid.lower()          # Windows 不区分大小写：MapRoute 和 maproute 是同一个 mod
+            out.setdefault(key, []).append({'zip': fn, 'archive': p, 'id': mid,
+                                            'size': g['size'], 'files': g['files']})
+    return out
+
+
+def list_mods(mods_dir):
+    """列源目录里的包，同一个 mod 只给一条（方案 A）。
+
+    整合包（一个 zip 里好几个 mod）不作为一个条目出现；同一 mod 在多个包里
+    出现时合并成一条，'sources' 给出来源清单，'size' 取最大的那份。
+    """
+    if not os.path.isdir(mods_dir):
+        return []
+    src = mod_sources(mods_dir)
+    out = []
+    for _key, items in src.items():
+        best = max(items, key=lambda x: (x['size'], x['files']))
+        mid = best.get('id') or _key
+        out.append({
+            'name': mid + '.zip',
+            'path': best['archive'],
+            'inner': mid,
+            'size': best['size'],
+            'version': guess_version(best['zip']),
+            'sources': items,
+        })
+    # 源目录里单独放的、不像整合包的 zip（没法拆出 mod 的那些）照原样列出来
+    for fn in sorted(os.listdir(mods_dir)):
+        if not fn.lower().endswith(MOD_EXT + ('.rar',)):
+            continue
+        if any(fn == s['zip'] for items in src.values() for s in items):
+            continue
+        p = os.path.join(mods_dir, fn)
+        out.append({'name': fn, 'path': p, 'size': os.path.getsize(p),
+                    'version': guess_version(fn), 'sources': []})
+    out.sort(key=lambda m: m['name'].lower())
     return out
 
 

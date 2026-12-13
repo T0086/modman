@@ -37,6 +37,147 @@ def human(n):
         n /= 1024
 
 
+class TreeList:
+    """Treeview 包一层，保持 Listbox 的用法（delete/insert/size/curselection）。
+
+    Treeview 有列宽、自动横向滚动，长名字不用再靠滚动条猜。
+    """
+
+    def __init__(self, master, palette):
+        self.tv = ttk.Treeview(master, columns=('c',), show='tree', selectmode='extended')
+        st = ttk.Style(master)
+        st.configure('MT.Treeview', background=palette['listbg'], fieldbackground=palette['listbg'],
+                     foreground=palette['fg'], bordercolor=palette['border'], rowheight=20)
+        st.map('MT.Treeview', background=[('selected', palette['sel'])],
+               foreground=[('selected', palette['sel_fg'])])
+        self.tv.configure(style='MT.Treeview')
+
+    def delete(self, first, last=None):
+        items = self.tv.get_children()
+        if first == 0 and last == 'end':
+            if items:
+                self.tv.delete(*items)
+            return
+        idx = int(first)
+        if 0 <= idx < len(items):
+            self.tv.delete(items[idx])
+
+    def insert(self, index, text):
+        self.tv.insert('', 'end', text=text)
+        # 列宽跟着最长一行走，否则 Treeview 会把超出部分直接裁掉
+        # 中文字宽按 16px 估：按 9px 估会低估一半，右边照样被裁
+        w = len(text) * 20 + 80   # 只用于横向滚动范围
+        try:
+            m = int(self.tv.tk.call('font', 'measure', 'TkTextFont', text))
+            w = max(w, m + 32)
+        except Exception:
+            pass
+        if w > getattr(self, '_col_w', 0):
+            self._col_w = w
+            self.tv.column('#0', width=min(w, 4000))
+
+    def size(self):
+        return len(self.tv.get_children())
+
+    def curselection(self):
+        return tuple(self.tv.index(i) for i in self.tv.selection())
+
+    def configure(self, **kw):
+        if 'yscrollcommand' in kw:
+            self.tv.configure(yscrollcommand=kw['yscrollcommand'])
+        if 'xscrollcommand' in kw:
+            self._xscroll = kw['xscrollcommand']
+        if 'selectmode' in kw:
+            self.tv.configure(selectmode=kw['selectmode'])
+
+    config = configure
+
+    def bind(self, seq, fn, add=None):
+        return self.tv.bind(seq, fn, add) if add is not None else self.tv.bind(seq, fn)
+
+    def __getattr__(self, name):
+        return getattr(self.tv, name)
+
+
+class ThinScrollbarH(tk.Canvas):
+    """横向版本的自绘滚动条：10px 高，灰色圆头滑块，跟竖条同一套颜色。"""
+
+    HEIGHT = 10
+
+    def __init__(self, master, palette, command=None, **kw):
+        kw.setdefault('height', self.HEIGHT)
+        kw.setdefault('highlightthickness', 0)
+        kw.setdefault('borderwidth', 0)
+        kw.setdefault('bg', palette['listbg'])
+        super().__init__(master, **kw)
+        self.p = palette
+        self.command = command
+        self.first, self.last = 0.0, 1.0
+        self._drag = None
+        self._hover = False
+        self.bind('<Configure>', lambda e: self.redraw())
+        self.bind('<Button-1>', self._press)
+        self.bind('<B1-Motion>', self._motion)
+        self.bind('<ButtonRelease-1>', lambda e: setattr(self, '_drag', None))
+        self.bind('<Enter>', lambda e: self._set_hover(True))
+        self.bind('<Leave>', lambda e: self._set_hover(False))
+
+    def _set_hover(self, v):
+        self._hover = v
+        self.redraw()
+
+    def set(self, first, last):
+        self.first, self.last = float(first), float(last)
+        self.redraw()
+
+    def _geom(self):
+        w = max(self.winfo_width(), 1)
+        left = int(self.first * w)
+        right = int(self.last * w)
+        if right - left < 2 * self.HEIGHT:
+            right = left + 2 * self.HEIGHT
+        return w, left, right
+
+    def redraw(self):
+        self.delete('all')
+        w, left, right = self._geom()
+        if self.last - self.first >= 0.999:
+            return
+        col = self.p['sel'] if self._hover else self.p['border']
+        y0, y1 = 3, self.HEIGHT - 3
+        r = (y1 - y0) // 2
+        self.create_rectangle(left + r, y0, right - r, y1, fill=col, outline='')
+        self.create_oval(left, y0, left + 2 * r, y1, fill=col, outline='')
+        self.create_oval(right - 2 * r, y0, right, y1, fill=col, outline='')
+
+    def _press(self, e):
+        w, left, right = self._geom()
+        if left <= e.x <= right:
+            self._drag = ('grab', e.x - left)
+        else:
+            self._drag = ('jump', 0)
+            self._jump(e.x)
+
+    def _jump(self, x):
+        if not self.command:
+            return
+        w = max(self.winfo_width(), 1)
+        frac = min(max(x / w - (self.last - self.first) / 2, 0.0), 1.0)
+        self.command('moveto', frac)
+
+    def _motion(self, e):
+        if not self._drag or not self.command:
+            return
+        kind, off = self._drag
+        w = max(self.winfo_width(), 1)
+        span = max(self.last - self.first, 0.01)
+        if kind == 'grab':
+            frac = (e.x - off) / w
+        else:
+            frac = e.x / w - span / 2
+        self.command('moveto', min(max(frac, 0.0), 1.0 - span))
+
+
 class ThinScrollbar(tk.Canvas):
     """10px 宽的自绘滚动条：只有一条圆角滑块，没有箭头和凹槽按钮。"""
 
@@ -239,6 +380,13 @@ class App(tk.Tk):
             _sb.p = c
             _sb.configure(bg=c['listbg'])
             _sb.redraw()
+        st.configure('TNotebook', background=c['bg'], bordercolor=c['border'])
+        st.configure('TNotebook.Tab', background=c['panel'], foreground=c['sub'],
+                     padding=(12, 4), bordercolor=c['border'])
+        st.map('TNotebook.Tab',
+               background=[('selected', c['bg']), ('active', c['sel'])],
+               foreground=[('selected', c['fg']), ('active', c['sel_fg'])],
+               expand=[('selected', (0, 0, 0, 0))])
         st.map('TCombobox',
                foreground=[('readonly', c['fg'])],
                fieldbackground=[('readonly', c['field'])],
@@ -344,8 +492,8 @@ class App(tk.Tk):
 
         mid = ttk.Frame(self, padding=(14, 0, 14, 6))
         mid.pack(fill='both', expand=True)
-        mid.columnconfigure(0, weight=3)
-        mid.columnconfigure(1, weight=2)
+        mid.columnconfigure(0, weight=1)
+        mid.columnconfigure(1, weight=1)
         mid.rowconfigure(0, weight=1)
 
         left = ttk.LabelFrame(mid, text='压缩包 0/0', padding=8)
@@ -359,27 +507,84 @@ class App(tk.Tk):
         self._scrollbars.append(sb)
         sb.grid(row=0, column=1, sticky='ns')
         self.lb_mods.configure(yscrollcommand=sb.set)
+        sbh2 = ThinScrollbarH(left, self.c, command=self.lb_mods.xview)
+        self._scrollbars.append(sbh2)
+        sbh2.grid(row=2, column=0, columnspan=1, sticky='ew')
+        self.lb_mods.configure(xscrollcommand=sbh2.set)
         self.lb_mods.bind('<Double-1>', lambda e: self.preview())
         btn = ttk.Frame(left)
-        btn.grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
-        ttk.Button(btn, text='预览', command=self.preview).pack(side='left')
-        ttk.Button(btn, text='安装', command=self.install).pack(side='left', padx=6)
-        ttk.Button(btn, text='更新', command=self.update_selected).pack(side='left')
-        ttk.Button(btn, text='检查更新', command=self.check_updates).pack(side='left', padx=6)
-        ttk.Button(btn, text='查 Nexus', command=self.check_nexus).pack(side='left')
-        ttk.Button(btn, text='打开目录', command=self.open_archive_dir).pack(side='left', padx=6)
+        btn.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(8, 0))
+        for i in range(3):
+            btn.columnconfigure(i, weight=1)
+
+        def _put(row, col, text, cmd):
+            b = ttk.Button(btn, text=text, command=cmd)
+            b.grid(row=row, column=col, sticky='ew', padx=3, pady=2)
+            return b
+
+        _put(0, 0, '预览', self.preview)
+        _put(0, 1, '安装', self.install)
+        _put(0, 2, '更新', self.update_selected)
+        _put(1, 0, '查更新', self.check_updates)
+        _put(1, 1, '查 Nexus', self.check_nexus)
+        _put(1, 2, '拆成单个', self.split_selected)
+        _put(2, 0, '打开目录', self.open_archive_dir)
 
         right = ttk.LabelFrame(mid, text='已装 0/0', padding=8)
         self.lf_right = right
         right.grid(row=0, column=1, sticky='nsew')
         right.rowconfigure(0, weight=1)
         right.columnconfigure(0, weight=1)
-        self.lb_done = self._listbox(right)
-        self.lb_done.grid(row=0, column=0, sticky='nsew')
-        sb2 = ThinScrollbar(right, self.c, command=self.lb_done.yview)
-        self._scrollbars.append(sb2)
-        sb2.grid(row=0, column=1, sticky='ns')
-        self.lb_done.configure(yscrollcommand=sb2.set)
+
+        nb = ttk.Notebook(right)
+        nb.grid(row=0, column=0, columnspan=2, sticky='nsew')
+
+        page_mine = ttk.Frame(nb)
+        page_ws = ttk.Frame(nb)
+        nb.add(page_mine, text='我的 mod')
+        nb.add(page_ws, text='创意工坊')
+        self.nb_right = nb
+
+        def _make_list(page):
+            page.rowconfigure(0, weight=1)
+            page.rowconfigure(2, minsize=12)
+            page.columnconfigure(0, weight=1)
+            # 关键：Treeview 装进固定尺寸的外框，列宽再大也不会撑变形整个窗口
+            wrap = ttk.Frame(page)
+            wrap.grid(row=0, column=0, sticky='nsew')
+            wrap.grid_propagate(False)
+            wrap.rowconfigure(0, weight=1)
+            wrap.columnconfigure(0, weight=1)
+
+            lb = TreeList(wrap, self.c)
+            lb.tv.grid(row=0, column=0, sticky='nsew')
+            sbv = ThinScrollbar(wrap, self.c, command=lb.tv.yview)
+            self._scrollbars.append(sbv)
+            sbv.grid(row=0, column=1, sticky='ns')
+            lb.tv.configure(yscrollcommand=sbv.set)
+            lb.tv.column('#0', width=760, anchor='w', stretch=False)
+            sbh = ThinScrollbarH(wrap, self.c, command=lb.tv.xview)
+            self._scrollbars.append(sbh)
+            sbh.grid(row=2, column=0, columnspan=2, sticky='ew')
+            wrap.rowconfigure(2, minsize=12)
+            lb.tv.configure(xscrollcommand=sbh.set)
+
+            def _fit(_e=None):
+                # 列宽 = max(容器宽, 最长一行)，超长的靠横向滚动看全
+                need = 360
+                for iid in lb.tv.get_children():
+                    t = lb.tv.item(iid, 'text')
+                    need = max(need, len(str(t)) * 20 + 80)
+                lb.tv.column('#0', width=max(need, wrap.winfo_width()))
+
+            wrap.bind('<Configure>', _fit)
+            lb._fit = _fit
+            return lb
+
+        self.lb_done = _make_list(page_mine)
+        self.lb_done.tv.bind('<Double-1>', lambda e: self.show_done_sources())
+        self.lb_ws = _make_list(page_ws)
+
         btn2 = ttk.Frame(right)
         btn2.grid(row=1, column=0, columnspan=2, sticky='w', pady=(8, 0))
         ttk.Button(btn2, text='卸载', command=self.uninstall).pack(side='left')
@@ -556,6 +761,10 @@ class App(tk.Tk):
 
     # ---------- 列表 ----------
     def refresh_all(self):
+        try:
+            core.migrate_installed_splits()
+        except Exception:
+            pass
         # 左栏
         self.lb_mods.delete(0, 'end')
         self.mods = core.list_mods(self.v_mods.get().strip())
@@ -566,7 +775,15 @@ class App(tk.Tk):
             vtxt = f' v{v}' if v else ''
             nx = self.nexus.get(m['name'])
             nxtxt = ('　⇧ Nexus ' + nx['remote']) if nx and nx.get('status') == 'newer' else ''
-            self.lb_mods.insert('end', f'{i:>2d}. [{tag}] {m["name"]}{vtxt}{nxtxt}　·　{human(m["size"])}')
+            mid_l = m.get('inner') or os.path.splitext(m['name'])[0]
+            _srcs = m.get('sources') or []
+            if len(_srcs) == 1:
+                srctxt = f'　·　来自 {_srcs[0]["zip"]}'
+            elif len(_srcs) > 1:
+                srctxt = f'（{len(_srcs)} 个来源）'
+            else:
+                srctxt = ''
+            self.lb_mods.insert('end', f'{i:>2d}. [{tag}] {mid_l}{srctxt}{vtxt}{nxtxt}　·　{human(m["size"])}')
         # 右栏
         self.lb_done.delete(0, 'end')
         self.inst = core.load_installed()
@@ -601,10 +818,23 @@ class App(tk.Tk):
                     tracked = any(it['path'].lower() in taken or
                                   any(t.startswith(it['path'].lower() + '/') for t in taken)
                                   for it in (scanned[i] for i in hit))
-                    base = os.path.splitext(m['name'])[0]
+                    # 虚拟条目名形如「X（在 包.zip 里）」：splitext 会把「.zip 里）」当扩展名切掉，
+                    # 于是每行都断在「包」后面。虚拟条目直接用原名。
+                    base = m.get('inner') or os.path.splitext(m['name'])[0]
+                    mid0 = m.get('inner') or os.path.splitext(base)[0]
+                    rec0 = self.inst.get(mid0) or {}
+                    cur_zip = os.path.basename(rec0.get('archive', ''))
+                    srcs = m.get('sources') or []
+                    srctxt = ('　·　来自 ' + cur_zip) if cur_zip else ''
+                    if len(srcs) == 1:
+                        srctxt = f'　·　来自 {srcs[0]["zip"]}'
+                    elif len(srcs) > 1:
+                        srctxt = f'（{len(srcs)} 个来源）'
+                    else:
+                        srctxt = ''
                     self.right_items.append({'name': base, 'tracked': tracked, 'kind': 'archive'})
                     no = self.mods.index(m) + 1
-                    self.lb_done.insert('end', f'{no:>2d}. [{"可撤" if tracked else "手动"}] {base}')
+                    self.lb_done.insert('end', f'{no:>2d}. [{"可撤" if tracked else "手动"}] {base}{srctxt}')
             for i, it in enumerate(scanned):
                 if i in used:
                     continue
@@ -613,6 +843,40 @@ class App(tk.Tk):
                 self.right_items.append({'name': it['name'], 'tracked': tracked,
                                          'kind': it['kind'], 'path': it['path']})
                 self.lb_done.insert('end', f'  · [{"可撤" if tracked else "手动"}] {it["name"]}')
+            # 创意工坊的 mod 不在 mods\ 里，单独列出来（只读展示，不参与卸载）
+            # 创意工坊单独一页：只读展示，不参与卸载
+            try:
+                self.lb_ws.delete(0, 'end')
+                for it in core.list_workshop(game):
+                    self.right_items.append({'name': it['name'], 'tracked': False,
+                                             'kind': 'workshop', 'path': it['path']})
+                    self.lb_ws.insert('end', f'[工坊] {it["name"]}')
+                self.nb_right.tab(1, text=f'创意工坊 {self.lb_ws.size()}')
+            except Exception:
+                pass
+
+            # 右栏以「游戏 mods 目录里真实存在的文件夹」为准重列一遍：
+            # 源目录里有、但没装的 mod 不应该出现在这里
+            try:
+                self.lb_done.delete(0, 'end')
+                mods_root = os.path.join(game, 'mods')
+                src_map = core.mod_sources(self.v_mods.get().strip())
+                dirs = sorted(d for d in os.listdir(mods_root)
+                              if os.path.isdir(os.path.join(mods_root, d))) if os.path.isdir(mods_root) else []
+                for d in dirs:
+                    rec = self.inst.get(d) or {}
+                    srcs = src_map.get(d.lower()) or []
+                    if len(srcs) == 1:
+                        tail = f'　·　来自 {srcs[0]["zip"]}'
+                    elif len(srcs) > 1:
+                        tail = f'（{len(srcs)} 个来源）'
+                    else:
+                        tail = ''
+                    mark = '可撤' if rec else '手动'
+                    self.lb_done.insert('end', f'  · [{mark}] {d}{tail}')
+            except Exception:
+                pass
+
             n_tracked = sum(1 for it in self.right_items if it['tracked'])
             matched = sum(1 for it in self.right_items if it.get('kind') == 'archive')
             self._set_counts(len(self.mods), matched)
@@ -855,7 +1119,7 @@ class App(tk.Tk):
             messagebox.showerror('游戏目录不对', f'这个目录不存在：{game}')
             return
         try:
-            writes, skipped, note = core.plan(m['path'], game)
+            writes, skipped, note = core.plan(m['path'], game, inner=m.get('inner'))
         except Exception as e:
             messagebox.showerror('读不了这个包', f'{type(e).__name__}: {e}')
             return
@@ -864,6 +1128,22 @@ class App(tk.Tk):
                       borderwidth=0, highlightthickness=0)
         txt.pack(fill='both', expand=True)
         txt.insert('end', note + '\n\n')
+        srcs = m.get('sources') or []
+        if len(srcs) > 1:
+            rec = core.load_installed().get(m.get('inner') or os.path.splitext(m['name'])[0]) or {}
+            cur_zip = os.path.basename(rec.get('archive', ''))
+            txt.insert('end', '来源（同一个 mod 出现在这些包里）：\n')
+            for x in sorted(srcs, key=lambda y: -y['size']):
+                mark = '  ← 已安装' if x['zip'] == cur_zip else ''
+                txt.insert('end', f"  {x['zip']} 里：{human(x['size'])}（{x['files']} 个文件）{mark}\n")
+            if cur_zip and cur_zip not in [x['zip'] for x in srcs]:
+                txt.insert('end', f'  已安装的那份来自：{cur_zip}（不在当前来源列表里）\n')
+            elif not cur_zip:
+                txt.insert('end', '  （还没有安装记录，不知道哪份装过）\n')
+            else:
+                over = [x['zip'] for x in srcs if x['zip'] != cur_zip]
+                txt.insert('end', f'  另外 {len(over)} 个来源里的版本没有安装过\n')
+            txt.insert('end', '\n')
         for w in writes:
             mark = '覆盖' if w['action'] == 'overwrite' else '新增'
             txt.insert('end', f'[{mark}] {w["rel"]}\n')
@@ -897,6 +1177,30 @@ class App(tk.Tk):
         picked = self._sel_mods()
         if not picked:
             return
+
+        # 方案 B：同名 mod 已经装着时，先把两边来源/大小摆出来再问
+        game0 = self.v_game.get().strip()
+        inst0 = core.load_installed()
+        for m in picked:
+            mid = m.get('inner') or os.path.splitext(m['name'])[0]
+            rec = inst0.get(mid)
+            if not rec:
+                continue
+            cur = os.path.basename(rec.get('archive', '')) or '（未记录）'
+            new_zip = next((x['zip'] for x in (m.get('sources') or []) if x['archive'] == m['path']),
+                           os.path.basename(m['path']))
+            if cur == new_zip:
+                continue
+            srcs = m.get('sources') or []
+            mine = next((x for x in srcs if x['zip'] == new_zip), None)
+            detail = ''
+            if mine:
+                detail = f"\n\n这次要装的：{mine['size']:,} 字节 / {mine['files']} 个文件"
+            if not messagebox.askyesno('同名 mod 已经装着',
+                                       f'「{mid}」现在装的是来自「{cur}」的版本。\n'
+                                       f'这次要装的是「{new_zip}」里的版本{detail}\n\n'
+                                       f'继续会覆盖游戏里的那一份，确定吗？'):
+                return
         game = self.v_game.get().strip()
         if not os.path.isdir(game):
             messagebox.showerror('游戏目录不对', f'这个目录不存在：{game}')
@@ -1019,7 +1323,7 @@ class App(tk.Tk):
                     self.log(f'   {"覆盖" if w["action"] == "overwrite" else "新增"} {w["rel"]}')
                 self.set_status('预览完成，没写任何文件')
                 return
-            ok, msg, rec = core.install(m['path'], game, variant=variant)
+            ok, msg, rec = core.install(m['path'], game, variant=variant, inner=m.get('inner'))
             self.log(('[装好] ' if ok else '[失败] ') + msg)
             for f in rec.get('files', [])[:60]:
                 self.log(f'   → {f}')
@@ -1050,11 +1354,11 @@ class App(tk.Tk):
             for m in mods:
                 try:
                     try:
-                        ws, _sk, _n = core.plan(m['path'], game)
+                        ws, _sk, _n = core.plan(m['path'], game, inner=m.get('inner'))
                         self.index[m['name']] = {w['rel'].lower() for w in ws}
                     except Exception:
                         self.index[m['name']] = set()
-                    d = core.diff_archive(m['path'], game)
+                    d = core.diff_virtual(m['path'], game, m['inner']) if m.get('inner') else core.diff_archive(m['path'], game)
                     if d['status'] != 'same':
                         ap = os.path.abspath(m['path']).lower()
                         for _rk, _rec in self.inst.items():
@@ -1089,7 +1393,7 @@ class App(tk.Tk):
             messagebox.showerror('游戏目录不对', f'这个目录不存在：{game}')
             return
         try:
-            d = core.diff_archive(m['path'], game)
+            d = core.diff_virtual(m['path'], game, m['inner']) if m.get('inner') else core.diff_archive(m['path'], game)
         except Exception as e:
             messagebox.showerror('检查失败', f'{type(e).__name__}: {e}')
             return
@@ -1205,6 +1509,59 @@ class App(tk.Tk):
 
         self.run_bg(job)
 
+
+    def split_selected(self):
+        """把选中的整合包拆成一个个 mod 的 zip，放到源目录下的「拆包」子目录。"""
+        picked = self._sel_mods()
+        if not picked:
+            return
+        out = os.path.join(self.v_mods.get().strip() or '.', '拆包')
+        ok_n, failed = 0, []
+        for m in picked:
+            try:
+                ok, msg, made = core.split_bundle(m['path'], out)
+                self.log(f'[拆包] {m["name"]}：{msg}')
+                if ok:
+                    ok_n += len(made)
+                else:
+                    failed.append(m['name'])
+            except Exception as e:
+                self.log(f'[拆包] {m["name"]} 失败：{type(e).__name__}: {e}')
+                failed.append(m['name'])
+        self.refresh_all()
+        messagebox.showinfo('拆包', f'拆出 {ok_n} 个 zip，放在：\n{out}' +
+                            (f'\n失败：{", ".join(failed)}' if failed else ''))
+
+
+    def show_done_sources(self):
+        """双击右栏某条：列出它来自哪些包、各自多大，哪个是当前装的。"""
+        try:
+            sel = self.lb_done.curselection()
+            if not sel:
+                return
+            item = self.lb_done.tv.get_children()[sel[0]]
+            text = self.lb_done.tv.item(item, 'text')
+            name = text.split('] ')[-1].split('（')[0].strip()
+            srcs = core.mod_sources(self.v_mods.get().strip()).get(name.lower()) or []
+            rec = core.load_installed().get(name) or {}
+            cur_zip = os.path.basename(rec.get('archive', ''))
+            if not srcs:
+                messagebox.showinfo(f'{name} 的来源',
+                                    f'游戏里装着「{name}」，但源目录里没有找到它的包。\n'
+                                    f'可能是手动放进去的，或原始包已经删了。')
+                return
+            lines = [f'「{name}」出现在 {len(srcs)} 个包里：', '']
+            for x in sorted(srcs, key=lambda y: -y['size']):
+                mark = '  ← 当前装的' if x['zip'] == cur_zip else ''
+                lines.append(f"  {x['zip']}：{human(x['size'])}（{x['files']} 个文件）{mark}")
+            if cur_zip and cur_zip not in [x['zip'] for x in srcs]:
+                lines.append(f'\n当前装的那份来自：{cur_zip}（不在源目录了）')
+            elif not cur_zip:
+                lines.append('\n没有安装记录，不知道装的是哪一份')
+            messagebox.showinfo(f'{name} 的来源', '\n'.join(lines))
+        except Exception as e:
+            messagebox.showerror('看来源出错', f'{type(e).__name__}: {e}')
+
     # ---------- 导出整合包 ----------
     def _files_of_item(self, it):
         """一项右栏条目对应游戏里的哪些文件。"""
@@ -1212,7 +1569,7 @@ class App(tk.Tk):
         if it.get('kind') == 'archive':
             out = set()
             for m in self.mods:
-                if os.path.splitext(m['name'])[0] == it['name']:
+                if (m['name'] if m.get('inner') else os.path.splitext(m['name'])[0]) == it['name']:
                     out |= {r for r in (self.index.get(m['name']) or set())}
                     ap = os.path.abspath(m['path']).lower()
                     for _k, rec in self.inst.items():
@@ -1293,7 +1650,7 @@ class App(tk.Tk):
 
     # ---------- 设置 ----------
     def open_settings(self):
-        win = self._dlg('设置', '660x340')
+        win = self._dlg('设置', '660x460')
         cfg = core.load_cfg()
 
         ttk.Label(win, text='游戏根目录（exe 同级那个文件夹，不是 mods 里面）',
