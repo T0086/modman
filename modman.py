@@ -49,7 +49,7 @@ STATE = os.path.join(APP_DIR, 'state')
 CFG = os.path.join(APP_DIR, 'config.json')
 
 # 版本号（「更新 modman」用它跟 GitHub release 的 tag 比）
-__version__ = '1.6.10'
+__version__ = '1.6.11'
 GITHUB_REPO = 'T0086/modman'
 
 MOD_EXT = ('.zip', '.7z', '.rar')
@@ -339,6 +339,13 @@ PAK_MAX = 999          # re_chunk_000.pak.patch_NNN 的上限，超了就不该�
 
 def _targets_for(files, game_dir, variant=None, inner=None):
     """把 (full, rel) 列表算成目标清单。variant 给了就只取那个顶层目录下的。"""
+    # variant_guard：选的这个目录里一个能写的文件都没有时（包结构和目录名对不上），
+    # 与其装出 0 个文件让用户以为装好了，不如退回整包
+    if variant and variant != '根目录':
+        _has = any(rel.replace(chr(92), '/').startswith(variant + '/')
+                   for _f, rel in files)
+        if not _has:
+            variant = None
     max_pak = 0
     for fn in os.listdir(game_dir):
         m = PAK_RE.match(fn)
@@ -433,6 +440,17 @@ def install(archive, game_dir, label='', variant=None, inner=None):
             raise RuntimeError('这个包不像 mod（没看到 reframework/ natives/ 这类目录，'
                                '也没有 .pak / modinfo.ini），为了不把游戏目录搞乱，没有装。')
         targets, _skipped = _targets_for(files, game_dir, variant, inner)
+        # 筛完一个文件都不剩 = 什么也没装上。以前这里照样写记录、还报「装好了」，
+        # 界面上就是一行 0 个文件的记录，看起来像装成功。宁可失败说清楚。
+        if not targets:
+            hint = ''
+            if variant:
+                hint = f'分支「{variant}」里没有能落的文件；换成整包再试一次。'
+            elif inner:
+                hint = f'没找到 mod「{inner}」的目录。'
+            else:
+                hint = '包里的文件都不认识（没有 reframework/ natives/ .pak / dll 这类落点）。'
+            raise RuntimeError(f'筛出来 0 个文件，什么都没装。{hint}')
 
         # 整合包里每个 mod 各自记一条：右边列表才会是一个一个的，而不是一整包
         groups = {}

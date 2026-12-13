@@ -676,9 +676,8 @@ class App(tk.Tk):
             if cur != dom:
                 cfg['nexusGame'] = dom
                 core.save_cfg(cfg)
-                self.v_hint.set(f'已识别：{label} → {dom}')
-            else:
-                self.v_hint.set(f'已识别：{label}')
+                self.log(f'游戏域名自动识别：{dom}')
+            self.v_hint.set(f'已识别：{label} → {dom}')
         else:
             self.v_hint.set('认不出这个游戏，游戏域名请在设置里填')
             self.log(f'认不出这个游戏（{label}），Nexus 域名要手工填：设置 → 游戏域名')
@@ -729,6 +728,7 @@ class App(tk.Tk):
                 self.refresh_presets()
                 self.v_preset.set(name)
                 self.refresh_all()
+                self.auto_domain()     # 换了游戏目录就得重认一次，不然「已识别」还挂着上一个游戏
                 return
 
     def save_preset_dialog(self):
