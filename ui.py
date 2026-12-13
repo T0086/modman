@@ -859,6 +859,7 @@ class App(tk.Tk):
             # 源目录里有、但没装的 mod 不应该出现在这里
             try:
                 self.lb_done.delete(0, 'end')
+                self.right_items = []
                 mods_root = os.path.join(game, 'mods')
                 src_map = core.mod_sources(self.v_mods.get().strip())
                 dirs = sorted(d for d in os.listdir(mods_root)
@@ -874,6 +875,14 @@ class App(tk.Tk):
                         tail = ''
                     mark = '可撤' if rec else '手动'
                     self.lb_done.insert('end', f'  · [{mark}] {d}{tail}')
+                    # 卸载/双击都按 right_items 的索引取项，这里必须同步重建，
+                    # 否则按钮点了匹配到错的行，看起来像「没反应」
+                    self.right_items.append({
+                        'name': d,
+                        'tracked': bool(rec),
+                        'kind': 'archive',
+                        'path': os.path.join(mods_root, d),
+                    })
             except Exception:
                 pass
 
@@ -1460,11 +1469,30 @@ class App(tk.Tk):
             return
         item = self.right_items[s[0]]
         if not item.get('tracked'):
-            messagebox.showinfo('撤不了这一项',
-                                f'「{item["name"]}」不是这个工具装的（没有安装记录），'
-                                f'所以不知道该还原成什么。\n\n'
-                                f'它多半是手动或别的管理器装的；要撤得手动删，'
-                                f'或者先用这个工具重装一次接管它。')
+            # 没有安装记录也能卸载：只是没法还原被覆盖的文件，直接删掉这个 mod 目录
+            name = item.get('name', '')
+            game_dir = self.v_game.get().strip()
+            target = item.get('path') or os.path.join(game_dir, 'mods', name)
+            target = os.path.abspath(target)
+            mods_root = os.path.abspath(os.path.join(game_dir, 'mods'))
+            if not target.lower().startswith(mods_root.lower() + os.sep):
+                messagebox.showerror('路径不对', f'拒绝删除：{target}\n它不在游戏的 mods 目录里。')
+                return
+            if not messagebox.askyesno('没有安装记录',
+                                       f'「{name}」不是这个工具装的，没有记录可以还原被覆盖的文件。\n\n'
+                                       f'直接删掉这个文件夹？\n{target}\n\n（删了就没了，撤不回来）'):
+                return
+            try:
+                import shutil
+                if os.path.isdir(target):
+                    shutil.rmtree(target)
+                elif os.path.isfile(target):
+                    os.remove(target)
+                self.log(f'[删除] {target}')
+                self.set_status(f'已删除 {name}')
+            except Exception as e:
+                messagebox.showerror('删除失败', f'{type(e).__name__}: {e}')
+            self.refresh_all()
             return
         key = None
         for k, rec in self.inst.items():
